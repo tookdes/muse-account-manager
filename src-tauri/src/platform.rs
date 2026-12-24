@@ -730,11 +730,17 @@ pub const WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS: &str =
    --disk-cache-size=33554432 --media-cache-size=16777216";
 
 #[cfg(windows)]
+pub fn windows_default_account_browser_args() -> String {
+  crate::windows_render::browser_args(WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS, false)
+}
+
+#[cfg(windows)]
 pub fn windows_proxy_browser_args(proxy: &url::Url) -> String {
-  format!(
+  let base = format!(
     "{WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS} --proxy-server={}",
     format_account_proxy(proxy)
-  )
+  );
+  crate::windows_render::browser_args(&base, false)
 }
 
 #[cfg(windows)]
@@ -744,7 +750,7 @@ pub fn with_windows_account_proxy(
   app_id: &str,
 ) -> Result<tauri::webview::WebviewBuilder<tauri::Wry>, String> {
   let Some(proxy) = proxy else {
-    return Ok(builder.additional_browser_args(WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS));
+    return Ok(builder.additional_browser_args(&windows_default_account_browser_args()));
   };
   check_windows_proxy_overrides(app_id)?;
   let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)?;
@@ -5778,11 +5784,12 @@ pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool 
 
 #[cfg(windows)]
 pub fn windows_manager_webview_args(software_render: bool) -> String {
-  if software_render {
-    "--disable-gpu --disable-gpu-compositing --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
-  } else {
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
-  }
+  // Explicit rendering preference affects the normal manager environment too;
+  // the emergency-recovery flag separately controls its dedicated fallback profile.
+  crate::windows_render::browser_args(
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion",
+    software_render,
+  )
 }
 
 #[cfg(windows)]

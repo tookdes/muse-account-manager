@@ -62,6 +62,64 @@
     std::fs::remove_dir_all(temp).unwrap();
   }
 
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn idle_suspend_completion_does_not_hide_reactivated_windows_view() {
+    let tmp = std::env::temp_dir().join(format!("maam-idle-suspend-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mgr = SessionManager::new(tmp.clone());
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let mut locked = mgr.inner.lock().await;
+    let flag = Arc::new(AtomicBool::new(false));
+    locked.warm_pool.insert(key.clone(), WarmDesktopEntry {
+      account_key: key.clone(),
+      view_instance_id: 1,
+      webview_label: "wv-idle-race".to_string(),
+      popup_label: None,
+      paint_ready: true,
+      readiness: tokio::sync::watch::channel(Ok(true)).0,
+      staged_painted: true,
+      navigation_reached: true,
+      load_gen: Arc::new(AtomicU64::new(1)),
+      last_url: None,
+      captured_identity_hint: None,
+      watcher_running: false,
+      probe_notify: Arc::new(tokio::sync::Notify::new()),
+      last_used_ms: 1,
+      proxy_timeout_deadline_ms: 0,
+      alive_flag: Arc::new(AtomicBool::new(true)),
+      suspended: Arc::clone(&flag),
+    });
+    assert!(SessionManager::can_suspend_idle_windows_view(&locked, &key, 1, 200_000));
+
+    // The user switches back after TrySuspend was scheduled, before it returns.
+    locked.active_slot = Some(ActiveSessionSlot {
+      account_key: key.clone(), view_instance_id: 1, switch_seq: 2, committed: true,
+    });
+    assert!(!SessionManager::can_suspend_idle_windows_view(&locked, &key, 1, 200_000));
+    assert!(SessionManager::finish_idle_windows_suspend(&locked, &key, 1, 200_000, true));
+    assert!(!flag.load(Ordering::SeqCst));
+    // Failure to suspend must also restore/reconcile the newly active view.
+    assert!(SessionManager::finish_idle_windows_suspend(&locked, &key, 1, 200_000, false));
+    assert!(!flag.load(Ordering::SeqCst));
+
+    locked.active_slot = None;
+    locked.warm_pool.get_mut(&key).unwrap().last_used_ms = 199_000;
+    assert!(!SessionManager::can_suspend_idle_windows_view(&locked, &key, 1, 200_000));
+    assert!(SessionManager::finish_idle_windows_suspend(&locked, &key, 1, 200_000, true));
+    assert!(!flag.load(Ordering::SeqCst));
+    locked.warm_pool.get_mut(&key).unwrap().last_used_ms = 1;
+    // An old callback must not touch a replacement view.
+    assert!(!SessionManager::finish_idle_windows_suspend(&locked, &key, 2, 200_000, true));
+    assert!(!flag.load(Ordering::SeqCst));
+    // When the view truly remains idle, the original power-saving behavior remains.
+    assert!(!SessionManager::finish_idle_windows_suspend(&locked, &key, 1, 200_000, true));
+    assert!(flag.load(Ordering::SeqCst));
+    drop(locked);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(tmp);
+  }
+
   #[tokio::test]
   async fn reorder_accounts_updates_only_target_provider_and_validates() {
     let temp_dir = std::env::temp_dir().join(format!("maam-reorder-test-{}", Uuid::new_v4()));

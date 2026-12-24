@@ -1440,10 +1440,6 @@ impl SessionManager {
           locked.notice = Some(format!("已为「{}」开启原生轻量单聊，已释放网页视图", alias));
         }
       } else {
-        if provider_id.is_dot() && locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-          locked.dot_browser_waiting_uuid = None;
-          locked.dot_oauth_authorize_url = None;
-        }
         if let Some(thread_url) = locked
           .store
           .cue_direct_chats
@@ -1467,9 +1463,6 @@ impl SessionManager {
       let snap = Self::snapshot_from_locked(&locked);
       (is_active, is_authed, snap)
     };
-    if provider_id.is_dot() && !enabled {
-      self.cancel_pending_dot_oauth_for_uuid(&uuid);
-    }
     self.emit_snapshot(app, &snap);
     if !enabled && is_active {
       return self.switch_account_internal(app, key, true).await;

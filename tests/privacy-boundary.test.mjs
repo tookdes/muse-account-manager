@@ -24,3 +24,13 @@ test('no author telemetry, promotion or upstream updater permission in any app c
  for(const c of capabilities) for(const p of c.permissions??[]) if(typeof p==='string')
     assert.doesNotMatch(p,/^allow-(record-telemetry|submit-diagnostic|get-sponsors|get-announcements|get-current-lottery|apply-frontend-hot-update|download-and-install-update)/);
 });
+
+test('unsupported Gemini browser credential collection and dormant IM transport stay absent',()=>{
+ const manifest=JSON.parse(read('browser-extension/manifest.json'));
+ assert.equal(manifest.permissions.includes('cookies'), false);
+ const browser=read('browser-extension/background.js')+read('src-tauri/src/browser_bridge.rs');
+ for(const token of ['gemini_poll_login','gemini_open_login','gemini_rpc_result','Network.getAllCookies','chrome.cookies.getAll'])
+   assert.equal(browser.includes(token), false, token);
+ assert.doesNotMatch(read('src-tauri/src/protocol_gemini.rs'), /mod desktop_browser_login/);
+ assert.equal(existsSync(resolve(root,'src-tauri/src/im_channel.rs')), false);
+});

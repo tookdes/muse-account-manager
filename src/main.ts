@@ -1300,7 +1300,7 @@ function ensureXiaodouQrLifecycle(
         clearXiaodouAuthDrafts();
         cueStageError = "";
         if (res.snapshot) {
-          snapshot = res.snapshot;
+          snapshot = newestSnapshot(res.snapshot);
         }
         rerenderPreservingScroll();
         return;
@@ -1826,6 +1826,20 @@ systemDarkQuery.addEventListener("change", () => {
 });
 
 let snapshot: ManagerSnapshot | null = null;
+function isSnapshotNewerOrEqual(next: ManagerSnapshot): boolean {
+  return !(
+    snapshot &&
+    typeof snapshot.stateVersion === "number" &&
+    typeof next.stateVersion === "number" &&
+    next.stateVersion < snapshot.stateVersion
+  );
+}
+
+// Events, delayed IPC responses, and the initial get_manager_state may arrive
+// out of order. Preserve the newest authoritative state already received.
+function newestSnapshot(next: ManagerSnapshot): ManagerSnapshot {
+  return snapshot && !isSnapshotNewerOrEqual(next) ? snapshot : next;
+}
 let hoverPrewarmTimer: number | null = null;
 
 function clearHoverPrewarmTimer(): void {
@@ -2127,8 +2141,8 @@ async function applyFrontendUiZoom(zoomPercent: number, persist: boolean): Promi
       persist,
     });
     if (persist) {
-      snapshot = nextSnap;
-      syncViewModeFromSnapshot(nextSnap);
+      snapshot = newestSnapshot(nextSnap);
+      syncViewModeFromSnapshot(snapshot);
       if (modal.kind === "settings") {
         modal.uiZoomPercent = clamped;
       }
@@ -2146,14 +2160,16 @@ function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
     const stageEl = document.querySelector<HTMLElement>(".wx-stage");
     const headerEl = document.querySelector<HTMLElement>(".wx-stage-header");
-    const rawWidth = stageEl
-      ? stageEl.getBoundingClientRect().left
-      : getDesktopLeftPaneWidth();
+    const stageRect = stageEl?.getBoundingClientRect();
+    const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
+    const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+    // Don't tell the native WebView to adopt hidden or transient dimensions.
+    if (document.visibilityState === "hidden" || vw < 200 || vh < 200) return;
+    if (stageRect && (stageRect.width < 40 || stageRect.height < 40)) return;
+    const rawWidth = stageRect ? stageRect.left : getDesktopLeftPaneWidth();
     const rawTop = headerEl ? headerEl.getBoundingClientRect().bottom : 52;
     const width = Number.isFinite(rawWidth) ? Math.max(0, rawWidth) : getDesktopLeftPaneWidth();
     const topOffset = Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 52;
-    const vw = Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
-    const vh = Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
     const key = `${width.toFixed(1)}|${topOffset.toFixed(1)}|${vw.toFixed(1)}|${vh.toFixed(1)}`;
     if (lastSyncedDesktopLayoutKey === key) return;
     lastSyncedDesktopLayoutKey = key;
@@ -2162,7 +2178,10 @@ function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
       topOffset,
       viewportWidth: vw > 0 ? vw : undefined,
       viewportHeight: vh > 0 ? vh : undefined,
-    }).catch(() => {});
+    }).catch(() => {
+      // Failed IPC must not leave this geometry permanently marked as synced.
+      if (lastSyncedDesktopLayoutKey === key) lastSyncedDesktopLayoutKey = "";
+    });
   };
   if (immediate) {
     if (desktopBackendWidthRaf !== null) {
@@ -5305,9 +5324,9 @@ async function setModal(
   modal = next;
   if (wasActive !== isActive) {
     try {
-      snapshot = await invoke<ManagerSnapshot>("set_modal_active", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("set_modal_active", {
         active: isActive,
-      });
+      }));
     } catch (err) {
       if (snapshot) {
         snapshot = { ...snapshot, notice: String(err) };
@@ -5360,7 +5379,7 @@ async function callCommand(
     try {
       const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
       if (myGen !== navSwitchGen) return true;
-      snapshot = nextSnap;
+      snapshot = newestSnapshot(nextSnap);
       syncViewModeFromSnapshot(snapshot);
       return true;
     } catch (err) {
@@ -5379,7 +5398,7 @@ async function callCommand(
   if (isGroupSendCmd) {
     saveScrollPosition();
     try {
-      snapshot = await invoke<ManagerSnapshot>(cmd, args);
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>(cmd, args));
       syncViewModeFromSnapshot(snapshot);
       return true;
     } catch (err) {
@@ -5404,7 +5423,7 @@ async function callCommand(
     restoreScrollPosition();
   }
   try {
-    snapshot = await invoke<ManagerSnapshot>(cmd, args);
+    snapshot = newestSnapshot(await invoke<ManagerSnapshot>(cmd, args));
     syncViewModeFromSnapshot(snapshot);
     return true;
   } catch (err) {
@@ -11729,12 +11748,12 @@ function bindGroupMessageRegionEvents(
     delete groupApprovalInputDrafts[msgId];
     if (inp) inp.value = "";
     try {
-      snapshot = await invoke<ManagerSnapshot>("resolve_group_approval", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("resolve_group_approval", {
         groupId: state.activeGroupId,
         msgId,
         decision,
         inputText: inputText != null ? inputText : null,
-      });
+      }));
       rerenderPreservingScroll();
     } catch (err) {
       showInlineNotice(String(err));
@@ -12054,13 +12073,13 @@ function bindGroupMessageRegionEvents(
       const msgId = btn.dataset.aiNoteMsg;
       if (!actionId || !scope || !targetId || !msgId) return;
       try {
-        snapshot = await invoke<ManagerSnapshot>("resolve_ai_note_action", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("resolve_ai_note_action", {
           scope,
           targetId,
           msgId,
           actionId,
           approve,
-        });
+        }));
         rerenderPreservingScroll();
       } catch (err) {
         if (snapshot) {
@@ -12079,12 +12098,12 @@ function bindGroupMessageRegionEvents(
       const msgId = btn.dataset.aiNoteMsg;
       if (!actionId || !scope || !targetId || !msgId) return;
       try {
-        snapshot = await invoke<ManagerSnapshot>("undo_ai_note_action", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("undo_ai_note_action", {
           scope,
           targetId,
           msgId,
           actionId,
-        });
+        }));
         snapshot.notice = t("已撤销 AI 笔记修改");
         rerenderPreservingScroll();
       } catch (err) {
@@ -12939,12 +12958,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     delete groupApprovalInputDrafts[msgId];
     if (inp) inp.value = "";
     try {
-      snapshot = await invoke<ManagerSnapshot>("resolve_group_approval", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("resolve_group_approval", {
         groupId: state.activeGroupId,
         msgId,
         decision,
         inputText: inputText != null ? inputText : null,
-      });
+      }));
       rerenderPreservingScroll();
     } catch (err) {
       showInlineNotice(String(err));
@@ -14389,7 +14408,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         autoIncludeProxy: checked,
       })
         .then((nextSnap) => {
-          snapshot = nextSnap;
+          snapshot = newestSnapshot(nextSnap);
           syncViewModeFromSnapshot(snapshot);
         })
         .catch(() => {});
@@ -14649,7 +14668,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.webdavHint = undefined;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("self_hosted_sync_auth", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("self_hosted_sync_auth", {
         url: cur.webdavUrlDraft.trim(),
         username: cur.webdavUserDraft.trim(),
         password: cur.selfHostedPassDraft,
@@ -14660,7 +14679,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         syncPassphrase: cur.webdavSyncPassDraft,
         isRegister: cur.selfHostedAuthMode === "register",
         syncRealtimeEnabled: cur.selfHostedRealtimeEnabled,
-      });
+      }));
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         syncCloudModalDrafts(cur, snapshot);
@@ -14689,7 +14708,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.webdavHint = undefined;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("self_hosted_sync_pull_events_now");
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("self_hosted_sync_pull_events_now"));
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.webdavHint = snapshot.settings.webdav?.lastSyncStatus || t("实时消息同步完成");
@@ -14744,7 +14763,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           "self_hosted_sync_revoke_device",
           { deviceId: devId }
         );
-        snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("get_manager_state"));
         syncViewModeFromSnapshot(snapshot);
         if (modal === cur) {
           cur.selfHostedDevices = nextDevices;
@@ -14772,7 +14791,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.error = undefined;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("self_hosted_sync_logout");
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("self_hosted_sync_logout"));
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         syncCloudModalDrafts(cur, snapshot);
@@ -14874,7 +14893,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         passphrase: cur.webdavSyncPassDraft,
         includeProxy: cur.includeProxy,
       });
-      snapshot = res.snapshot;
+      snapshot = newestSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
@@ -14930,7 +14949,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
     try {
       const isSelfHosted = cur.cloudProvider === "self_hosted";
-      snapshot = await invoke<ManagerSnapshot>("update_cloud_sync_config", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("update_cloud_sync_config", {
         config: buildCloudRequestConfig(cur),
         syncPassphrase: cur.webdavSyncPassDraft,
         autoSyncEnabled: isSelfHosted ? cur.selfHostedRealtimeEnabled : cur.webdavAutoEnabled,
@@ -14939,7 +14958,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         autoPullOnResume: isSelfHosted ? true : cur.cloudAutoPullOnResume,
         autoPushIntervalMins: cur.webdavAutoIntervalMins,
         autoIncludeProxy: isSelfHosted ? cur.includeProxy : cur.webdavAutoIncludeProxy,
-      });
+      }));
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.webdavHint = t("同步设置已保存");
@@ -15017,10 +15036,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.webdavHint = undefined;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("import_cloud_sync_config_uri", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("import_cloud_sync_config_uri", {
         configUri: uri,
         pullNow: true,
-      });
+      }));
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.tab = "webdav";
@@ -15250,7 +15269,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         passphrase: parsedPass,
         includeProxy: cur.includeProxy,
       });
-      snapshot = res.snapshot;
+      snapshot = newestSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
@@ -15283,7 +15302,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         passphrase: cur.lanPullPassDraft.trim(),
         includeProxy: cur.includeProxy,
       });
-      snapshot = res.snapshot;
+      snapshot = newestSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
@@ -15375,7 +15394,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         passphrase: cur.fileImportPassDraft,
         includeProxy: cur.includeProxy,
       });
-      snapshot = res.snapshot;
+      snapshot = newestSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
@@ -15488,7 +15507,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           bypassTun: cur.relayBypassTunDraft,
           enableIpv6: cur.relayEnableIpv6Draft,
         });
-        snapshot = nextState;
+        snapshot = newestSnapshot(nextState);
         if (modal === cur) {
           cur.relaySavedMsg = t("全局前置线路已保存");
         }
@@ -16117,14 +16136,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           .replace(/^#+\s*/, "")
           .slice(0, 36);
         try {
-          snapshot = await invoke<ManagerSnapshot>("upsert_note", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("upsert_note", {
             id: null,
             title: firstLine || activeDirectTarget.displayName,
             content: msg.content.trim(),
             tags: [activeDirectPid],
             pinned: false,
             sourceLabel: activeDirectTarget.displayName,
-          });
+          }));
           snapshot.notice = t("已收藏到笔记本");
           rerenderPreservingScroll();
         } catch (err) {
@@ -16150,12 +16169,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         try {
           const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
           if (!msg.content.trim() && uploadAttachments.length === 0) return;
-          snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("send_direct_message", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             content: msg.content,
             attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-          });
+          }));
           forceChatScrollBottomKeys.add(directScrollKey);
         } catch (err) {
           cueStageError = String(err);
@@ -16200,9 +16219,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#cue-browser-login-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("start_cue_browser_login", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("start_cue_browser_login", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -16231,10 +16250,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("import_cue_token_or_cookies", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("import_cue_token_or_cookies", {
           uuid: activeCueUuid,
           rawInput: raw,
-        });
+        }));
         cueTokenDraft = "";
         cueShowTokenPaste = false;
       });
@@ -16249,14 +16268,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#cue-refresh-status-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
         if (activeDirectPid === "cue") {
-          snapshot = await invoke<ManagerSnapshot>("refresh_cue_account_status", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("refresh_cue_account_status", {
             uuid: activeCueUuid,
-          });
+          }));
         } else {
-          snapshot = await invoke<ManagerSnapshot>("reload_account", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("reload_account", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
-          });
+          }));
         }
       });
     });
@@ -16266,11 +16285,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         await setModal({ kind: "none" });
       }
       await runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
           enabled: false,
-        });
+        }));
       });
     };
 
@@ -16286,11 +16305,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const cancelDirectMsg = (msgId: string) => {
       if (!msgId) return;
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("cancel_direct_message", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
           msgId,
-        });
+        }));
       });
     };
     document.querySelector("#cue-direct-stop-btn")?.addEventListener("click", (ev) => {
@@ -16307,11 +16326,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const msgId = btn.dataset.directRetryMsgId ?? "";
         if (!msgId) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("retry_direct_message", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("retry_direct_message", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             msgId,
-          });
+          }));
         });
       });
     });
@@ -16321,12 +16340,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const decision = btn.dataset.approveDecision ?? "";
         if (!msgId || !decision) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("resolve_direct_approval", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("resolve_direct_approval", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             msgId,
             decision,
-          });
+          }));
         });
       });
     });
@@ -16345,9 +16364,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#cue-cancel-waiting-btn")?.addEventListener("click", async () => {
       try {
-        snapshot = await invoke<ManagerSnapshot>("cancel_cue_browser_waiting", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("cancel_cue_browser_waiting", {
           uuid: activeCueUuid,
-        });
+        }));
         cueStageError = "";
       } catch (err) {
         cueStageError = String(err);
@@ -16363,17 +16382,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#cue-logout-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("logout_cue_account", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("logout_cue_account", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
     document.querySelector("#cue-sync-agents-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("sync_cue_agents", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("sync_cue_agents", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -16409,13 +16428,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("save_cue_custom_role", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("save_cue_custom_role", {
           uuid: activeCueUuid,
           roleId: null,
           name: roleName,
           sessionUid: cueRoleSessionDraft.trim() || null,
           rolePrompt: cueRolePromptDraft.trim() || null,
-        });
+        }));
         cueRoleComposerOpen = false;
         cueRoleNameDraft = "";
         cueRoleSessionDraft = "";
@@ -16428,10 +16447,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const agentUid = btn.dataset.selectCueAgent;
         if (!agentUid) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("select_cue_agent", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("select_cue_agent", {
             uuid: activeCueUuid,
             agentUid,
-          });
+          }));
         });
       });
     });
@@ -16442,10 +16461,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const roleId = btn.dataset.deleteCueRole;
         if (!roleId) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("delete_cue_custom_role", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("delete_cue_custom_role", {
             uuid: activeCueUuid,
             roleId,
-          });
+          }));
         });
       });
     });
@@ -16453,9 +16472,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#xiaodou-logout-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
         clearXiaodouAuthDrafts();
-        snapshot = await invoke<ManagerSnapshot>("logout_xiaodou_account", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("logout_xiaodou_account", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -16471,18 +16490,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#xiaodou-sso-login-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("open_xiaodou_sso_login", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("open_xiaodou_sso_login", {
           uuid: activeCueUuid,
-        });
+        }));
         xiaodouSmsHint = t("已打开小豆官方认证窗口，完成手机号验证码登录后将自动同步");
       });
     });
 
     document.querySelector("#xiaodou-check-login-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("check_xiaodou_login_status", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("check_xiaodou_login_status", {
           uuid: activeCueUuid,
-        });
+        }));
         const synced = snapshot.accounts.find(
           (a) => a.providerId === "xiaodou" && a.uuid === activeCueUuid
         );
@@ -16510,28 +16529,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("import_account_cookies", {
           providerId: "xiaodou",
           uuid: activeCueUuid,
           rawCookies: raw,
-        });
+        }));
         clearXiaodouAuthDrafts();
       });
     });
 
     document.querySelector("#dot-browser-login-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("start_dot_browser_login", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("start_dot_browser_login", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
     document.querySelector("#dot-cancel-waiting-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("cancel_dot_browser_login", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("cancel_dot_browser_login", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -16570,10 +16589,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("complete_dot_oauth_callback", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("complete_dot_oauth_callback", {
           uuid: activeCueUuid,
           input: raw,
-        });
+        }));
         dotCallbackDraft = "";
         dotShowManualPaste = false;
       });
@@ -16583,9 +16602,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       void runCueStageAction(async () => {
         dotCallbackDraft = "";
         dotShowManualPaste = false;
-        snapshot = await invoke<ManagerSnapshot>("logout_dot_account", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("logout_dot_account", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -16617,12 +16636,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       forceChatScrollBottomKeys.add(directScrollKey);
       rerenderPreservingScroll();
       try {
-        snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("send_direct_message", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
           content: text,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-        });
+        }));
         forceChatScrollBottomKeys.add(directScrollKey);
         cueDirectDrafts[activeDraftKey] = "";
         directAttachedFiles[activeDraftKey] = [];
@@ -16691,11 +16710,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (!topicId) return;
         directTopicsOpen = false;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             topicId,
-          });
+          }));
         });
       });
     });
@@ -16705,11 +16724,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const topicId = btn.dataset.deleteTopicId;
         if (!topicId) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("delete_direct_chat_topic", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("delete_direct_chat_topic", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             topicId,
-          });
+          }));
           if (topicId === "__current__") {
             directTopicsOpen = false;
           }
@@ -16719,10 +16738,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#cue-direct-new-topic-btn")?.addEventListener("click", () => {
       directTopicsOpen = false;
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("clear_direct_chat", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("clear_direct_chat", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
   }
@@ -16752,17 +16771,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#hark-reopen-browser-btn")?.addEventListener("click", () => {
       void runHarkStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("reopen_hark_browser_login", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("reopen_hark_browser_login", {
           uuid: activeHarkUuid,
-        });
+        }));
       });
     });
 
     document.querySelector("#hark-cancel-waiting-btn")?.addEventListener("click", () => {
       void runHarkStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("cancel_hark_browser_waiting", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("cancel_hark_browser_waiting", {
           uuid: activeHarkUuid,
-        });
+        }));
       });
     });
   }
@@ -17351,7 +17370,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         providerId: currentModal.account.providerId,
         uuid: currentModal.account.uuid,
       });
-      snapshot = nextState;
+      snapshot = newestSnapshot(nextState);
       syncViewModeFromSnapshot(snapshot);
       if (modal === currentModal) {
         currentModal.proxyTestResult = {
@@ -17625,7 +17644,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         requireApprovalForSensitive: cur.bridgeRequireApproval,
         regenerateToken,
       });
-      snapshot = res.snapshot;
+      snapshot = newestSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.bridgeStatus = res.status;
@@ -18388,7 +18407,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           .split(/\r?\n/)
           .map((s) => s.trim())
           .filter(Boolean);
-        snapshot = await invoke<ManagerSnapshot>("update_computer_use_settings", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("update_computer_use_settings", {
           settings: {
             enabled: cur.cuEnabledDraft,
             approvalMode: cur.cuApprovalModeDraft,
@@ -18398,10 +18417,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             allowRemoteControl: cur.cuAllowRemoteControlDraft,
             localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
           },
-        });
+        }));
       } else {
         const prevCu = snapshot?.settings.computerUse;
-        snapshot = await invoke<ManagerSnapshot>("update_computer_use_settings", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("update_computer_use_settings", {
           settings: {
             enabled: prevCu?.enabled ?? false,
             approvalMode: prevCu?.approvalMode ?? "auto_gui_ask_shell",
@@ -18411,7 +18430,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             allowRemoteControl: prevCu?.allowRemoteControl ?? false,
             localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
           },
-        });
+        }));
       }
       if (modal === cur) {
         await setModal({ kind: "none" });
@@ -18672,7 +18691,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         url: cur.mcpUrlDraft.trim(),
         bearerToken: cur.mcpTokenDraft.trim(),
       };
-      snapshot = await invoke<ManagerSnapshot>("upsert_mcp_server", { config: cfg });
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("upsert_mcp_server", { config: cfg }));
       if (modal === cur) {
         cur.mcpNameDraft = "";
         cur.mcpCommandDraft = "";
@@ -18696,9 +18715,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const srv = state.settings.mcpServers?.find((s) => s.id === id);
       if (!srv) return;
       try {
-        snapshot = await invoke<ManagerSnapshot>("upsert_mcp_server", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("upsert_mcp_server", {
           config: { ...srv, enabled: cb.checked },
-        });
+        }));
         if (modal === cur) rerenderPreservingScroll();
       } catch (err) {
         if (modal === cur) {
@@ -18742,7 +18761,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const id = btn.dataset.mcpDelId;
       if (!id) return;
       try {
-        snapshot = await invoke<ManagerSnapshot>("delete_mcp_server", { id });
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("delete_mcp_server", { id }));
         if (modal === cur) rerenderPreservingScroll();
       } catch (err) {
         if (modal === cur) {
@@ -19087,7 +19106,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
                 regenerateToken: false,
               }
             );
-            snapshot = bridgeRes.snapshot;
+            snapshot = newestSnapshot(bridgeRes.snapshot);
             currentModal.bridgeStatus = bridgeRes.status;
           } catch (bridgeErr) {
             currentModal.error = String(bridgeErr);
@@ -19418,7 +19437,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cb.addEventListener("change", async () => {
       const enabled = cb.checked;
       try {
-        snapshot = await invoke<ManagerSnapshot>("set_ai_note_access", { enabled });
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("set_ai_note_access", { enabled }));
         snapshot.notice = enabled
           ? t("已开启 AI 读写全局笔记本")
           : t("已关闭 AI 读写全局笔记本");
@@ -19465,13 +19484,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const msgId = btn.dataset.aiNoteMsg;
       if (!actionId || !scope || !targetId || !msgId) return;
       try {
-        snapshot = await invoke<ManagerSnapshot>("resolve_ai_note_action", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("resolve_ai_note_action", {
           scope,
           targetId,
           msgId,
           actionId,
           approve,
-        });
+        }));
         rerenderPreservingScroll();
       } catch (err) {
         if (snapshot) {
@@ -19489,12 +19508,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const msgId = btn.dataset.aiNoteMsg;
       if (!actionId || !scope || !targetId || !msgId) return;
       try {
-        snapshot = await invoke<ManagerSnapshot>("undo_ai_note_action", {
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("undo_ai_note_action", {
           scope,
           targetId,
           msgId,
           actionId,
-        });
+        }));
         snapshot.notice = t("已撤销 AI 笔记修改");
         rerenderPreservingScroll();
       } catch (err) {
@@ -19528,10 +19547,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     try {
       const title = cur.titleDraft.trim() || t("笔记");
       const snippet = `【${title}】\n${cur.contentDraft.trim()}`.slice(0, 1800);
-      snapshot = await invoke<ManagerSnapshot>("append_group_shared_context", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("append_group_shared_context", {
         groupId: state.activeGroupId,
         snippet,
-      });
+      }));
       snapshot.notice = t("已写入当前群共享上下文");
       await setModal({ kind: "none" });
     } catch (err) {
@@ -19550,7 +19569,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.error = undefined;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("delete_note", { noteId: cur.noteId });
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("delete_note", { noteId: cur.noteId }));
       await setModal({ kind: "none" });
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -19572,14 +19591,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .split(/[,，、\n]+/)
         .map((s) => s.trim())
         .filter(Boolean);
-      snapshot = await invoke<ManagerSnapshot>("upsert_note", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("upsert_note", {
         id: cur.noteId,
         title: cur.titleDraft,
         content: cur.contentDraft,
         tags,
         pinned: cur.pinnedDraft,
         sourceLabel: cur.sourceLabelDraft,
-      });
+      }));
       await setModal({ kind: "none" });
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -19602,7 +19621,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         modal.error = undefined;
         render();
         try {
-          snapshot = await invoke<ManagerSnapshot>("delete_custom_provider", { providerId });
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("delete_custom_provider", { providerId }));
           syncViewModeFromSnapshot(snapshot);
         } catch (err) {
           if (modal.kind === "custom-provider") modal.error = String(err);
@@ -19655,12 +19674,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .split(/[\s,，]+/)
         .map((s) => s.trim())
         .filter(Boolean);
-      snapshot = await invoke<ManagerSnapshot>("add_custom_provider", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("add_custom_provider", {
         name: cur.nameDraft.trim(),
         shortName: cur.shortNameDraft.trim(),
         entryUrl: cur.entryUrlDraft.trim(),
         allowedHosts: hosts,
-      });
+      }));
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.nameDraft = "";
@@ -19719,7 +19738,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.error = undefined;
       render();
       try {
-        snapshot = await invoke<ManagerSnapshot>("delete_prompt_template", { id });
+        snapshot = newestSnapshot(await invoke<ManagerSnapshot>("delete_prompt_template", { id }));
         if (cur.editingId === id) {
           cur.editingId = null;
           cur.shortcutDraft = "";
@@ -19743,12 +19762,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.error = undefined;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("save_prompt_template", {
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("save_prompt_template", {
         id: cur.editingId,
         shortcut: cur.shortcutDraft.trim(),
         title: cur.titleDraft.trim(),
         content: cur.contentDraft.trim(),
-      });
+      }));
       if (modal === cur) {
         cur.editingId = null;
         cur.shortcutDraft = "";
@@ -19791,7 +19810,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.refreshingAll = true;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("trigger_quota_sync");
+      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("trigger_quota_sync"));
     } catch {
     } finally {
       dashboardRefreshingAll = false;
@@ -19849,11 +19868,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       directTopicsOpen = false;
       if (topicId) {
         try {
-          snapshot = await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
+          snapshot = newestSnapshot(await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
             providerId: pid,
             uuid,
             topicId,
-          });
+          }));
         } catch {
         }
       }
@@ -20036,10 +20055,10 @@ async function bootstrap(): Promise<void> {
     }
       }, { target: "manager" });
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
-    clearPendingStreamRenders();
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
-    if (prevSnapshot?.stateVersion && nextSnapshot.stateVersion && nextSnapshot.stateVersion < prevSnapshot.stateVersion) return;
+    if (!isSnapshotNewerOrEqual(nextSnapshot)) return;
+    clearPendingStreamRenders();
     if (imeComposing) {
       const ae = document.activeElement;
       if (!ae || (ae.tagName !== "INPUT" && ae.tagName !== "TEXTAREA")) {
@@ -20053,7 +20072,7 @@ async function bootstrap(): Promise<void> {
       prevSnapshot &&
       groupModalVisualSignature(prevSnapshot) === groupModalVisualSignature(nextSnapshot)
     ) {
-      snapshot = nextSnapshot;
+      snapshot = newestSnapshot(nextSnapshot);
       syncViewModeFromSnapshot(snapshot);
       if (snapshot.activeAccount || !snapshot.switchingAccount) {
         optimisticSwitching = null;
@@ -20061,7 +20080,7 @@ async function bootstrap(): Promise<void> {
       return;
     }
     if (imeComposing) {
-      snapshot = nextSnapshot;
+      snapshot = newestSnapshot(nextSnapshot);
       syncViewModeFromSnapshot(snapshot);
       if (snapshot.activeAccount || !snapshot.switchingAccount) {
         optimisticSwitching = null;
@@ -20094,7 +20113,7 @@ async function bootstrap(): Promise<void> {
         : null;
       if (groupMetaSame && nextGroup && msgContainer) {
         saveScrollPosition();
-        snapshot = nextSnapshot;
+        snapshot = newestSnapshot(nextSnapshot);
         syncViewModeFromSnapshot(snapshot);
         if (snapshot.activeAccount || !snapshot.switchingAccount) {
           optimisticSwitching = null;
@@ -20109,7 +20128,7 @@ async function bootstrap(): Promise<void> {
       }
     }
     saveScrollPosition();
-    snapshot = nextSnapshot;
+    snapshot = newestSnapshot(nextSnapshot);
     syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
     syncViewModeFromSnapshot(snapshot);
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
@@ -20380,7 +20399,7 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+  snapshot = newestSnapshot(await invoke<ManagerSnapshot>("get_manager_state"));
   if (snapshot.platform === "windows") {
     [softwareRendering, singboxStatus] = await Promise.all([
       invoke<boolean>("software_render_preference").catch(() => null),
@@ -20465,7 +20484,10 @@ async function bootstrap(): Promise<void> {
     if (clearUnreadForActiveSelection(snapshot)) {
       rerenderPreservingScroll();
     }
-
+    if (snapshot && !isMobilePlatform(snapshot.platform)) {
+      lastSyncedDesktopLayoutKey = "";
+      syncDesktopLeftPaneWidthToBackend(false);
+    }
   });
   window.addEventListener("blur", () => {
     hideQuotaHoverPopover();
@@ -20505,10 +20527,13 @@ async function bootstrap(): Promise<void> {
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+      if (snapshot && !isMobilePlatform(snapshot.platform)) {
+        lastSyncedDesktopLayoutKey = "";
+        syncDesktopLeftPaneWidthToBackend(false);
+      }
       if (clearUnreadForActiveSelection(snapshot)) {
         rerenderPreservingScroll();
       }
-
     }
   });
 }

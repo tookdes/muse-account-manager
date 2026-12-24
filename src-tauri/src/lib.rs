@@ -6,8 +6,6 @@ mod extensions;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
-mod im_channel;
-#[cfg(desktop)]
 mod mcp_bridge;
 mod note_agent;
 mod observability;
@@ -3386,6 +3384,9 @@ pub fn run() {
   builder
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
+      // The configuration has no automatic windows. Freeze the local render
+      // mode here, before manager and account WebView2 environments are built.
+      // Do not rely on environment-variable overrides (ignored when elevated).
       #[cfg(windows)]
       windows_render::prepare(&app_data_dir)?;
       let cleanup_dir = app_data_dir.clone();

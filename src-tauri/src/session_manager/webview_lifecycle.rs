@@ -2328,6 +2328,8 @@ impl SessionManager {
         tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
       )
       .disable_drag_drop_handler()
+      // Tauri 2.12.6 reuses the opener's WebView2 environment here, so the
+      // popup inherits its render mode and proxy without a different profile.
       .window_features(features)
       .initialization_script(&popup_auto_approve_js)
       .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(

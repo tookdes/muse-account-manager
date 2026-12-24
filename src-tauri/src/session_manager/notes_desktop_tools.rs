@@ -3156,7 +3156,6 @@ impl SessionManager {
       self.clear_pending_hark_login(&uuid);
     }
     if provider_id.is_dot() {
-      self.cancel_pending_dot_oauth_for_uuid(&uuid);
       self.cancel_dot_watchers_for_account(&uuid);
     }
     self.invalidate_windows_protocol_cookie_cache(&key);
@@ -3202,10 +3201,6 @@ impl SessionManager {
       }
       if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.hark_browser_waiting_uuid = None;
-      }
-      if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-        locked.dot_browser_waiting_uuid = None;
-        locked.dot_oauth_authorize_url = None;
       }
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());

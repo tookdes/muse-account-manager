@@ -2717,9 +2717,6 @@ impl SessionManager {
         if provider_id.is_hark() && locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.hark_browser_waiting_uuid = None;
         }
-        if provider_id.is_gemini() && locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-          locked.gemini_browser_waiting_uuid = None;
-        }
         locked.account_page_errors.remove(&key);
         locked.prewarm_failed.remove(&key);
         locked.cookie_checked_at.remove(&key);
@@ -2951,7 +2948,6 @@ impl SessionManager {
         self.clear_pending_hark_login(&key.uuid);
       }
       if key.provider_id.is_dot() {
-        self.cancel_pending_dot_oauth_for_uuid(&key.uuid);
         self.cancel_dot_watchers_for_account(&key.uuid);
       }
       self.invalidate_windows_protocol_cookie_cache(key);
@@ -3008,16 +3004,6 @@ impl SessionManager {
         }
         if locked.hark_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
           locked.hark_browser_waiting_uuid = None;
-        }
-        if locked.dot_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
-          locked.dot_browser_waiting_uuid = None;
-          locked.dot_oauth_authorize_url = None;
-        }
-        if key.provider_id.is_gemini()
-          && locked.gemini_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str())
-        {
-          self.cancel_pending_gemini_browser_login_for_uuid(&key.uuid);
-          locked.gemini_browser_waiting_uuid = None;
         }
       }
 
@@ -3129,7 +3115,6 @@ impl SessionManager {
       self.clear_pending_hark_login(&uuid);
     }
     if provider_id.is_dot() {
-      self.cancel_pending_dot_oauth_for_uuid(&uuid);
       self.cancel_dot_watchers_for_account(&uuid);
     }
     self.invalidate_windows_protocol_cookie_cache(&key);
@@ -3195,14 +3180,6 @@ impl SessionManager {
       }
       if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.hark_browser_waiting_uuid = None;
-      }
-      if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-        locked.dot_browser_waiting_uuid = None;
-        locked.dot_oauth_authorize_url = None;
-      }
-      if provider_id.is_gemini() && locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-        self.cancel_pending_gemini_browser_login_for_uuid(&uuid);
-        locked.gemini_browser_waiting_uuid = None;
       }
       let active_matches = locked
         .active_slot

@@ -87,7 +87,7 @@ use webview_scripts::*;
 
 mod accounts_proxy;
 mod auth_providers;
-mod bridges_im;
+mod browser_companion;
 mod cloud_sync;
 mod direct_chat;
 mod group_chat;
@@ -520,11 +520,7 @@ pub(crate) struct InnerState {
   recent_synced_cookie_keys: HashMap<AccountKey, u64>,
   cue_browser_waiting_uuid: Option<String>,
   hark_browser_waiting_uuid: Option<String>,
-  dot_browser_waiting_uuid: Option<String>,
-  dot_oauth_authorize_url: Option<String>,
-  gemini_browser_waiting_uuid: Option<String>,
   xiaodou_pending_clear: HashSet<AccountKey>,
-  xiaodou_sms_pre_cookies: HashMap<String, Vec<platform::ImportedCookieSpec>>,
   pub(crate) notice: Option<String>,
   modal_active: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -607,29 +603,6 @@ pub struct ScanQrResult {
   pub cancelled: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XiaodouQrStartResult {
-  pub token: String,
-  pub qr_data_url: String,
-  pub expire_time: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XiaodouQrPollResult {
-  pub status: String,
-  pub message: Option<String>,
-  pub snapshot: Option<ManagerSnapshot>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XiaodouSmsSendResponse {
-  pub retry_after_secs: u64,
-  pub message: String,
-}
-
 #[cfg(any(desktop, target_os = "android"))]
 type CueLoginWaiter = tokio::sync::oneshot::Sender<Result<ManagerSnapshot, String>>;
 
@@ -691,21 +664,6 @@ impl PendingHarkLoginState {
       .find(|pending| pending.uuid == uuid && pending.expires_at > now)
       .map(|pending| pending.browser_url.clone())
   }
-}
-
-struct DotOAuthPending {
-  uuid: String,
-  state: String,
-  code_verifier: String,
-  redirect_uri: String,
-  #[allow(dead_code)]
-  auth_url: String,
-  cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-struct GeminiBrowserLoginPending {
-  uuid: String,
-  cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 const MAX_PROTOCOL_AUTO_APPROVALS: usize = 24;
@@ -1153,8 +1111,6 @@ pub struct SessionManager {
   #[cfg(any(desktop, target_os = "android"))]
   cue_login_state: std::sync::Mutex<PendingCueLoginState>,
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
-  dot_oauth_pending: std::sync::Mutex<Option<DotOAuthPending>>,
-  gemini_browser_pending: std::sync::Mutex<Option<GeminiBrowserLoginPending>>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
@@ -1170,9 +1126,6 @@ pub struct SessionManager {
   browser_bridge: Arc<crate::browser_bridge::BrowserBridgeRuntime>,
   #[cfg(desktop)]
   local_mcp: Arc<crate::mcp_bridge::LocalMcpServerRuntime>,
-  #[cfg(desktop)]
-  #[allow(dead_code)]
-  pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
   in_flight_protocol_muse: std::sync::Mutex<HashMap<AccountKey, usize>>,
@@ -1253,8 +1206,6 @@ impl SessionManager {
     #[cfg(desktop)]
     let local_mcp =
       crate::mcp_bridge::LocalMcpServerRuntime::new(loaded.store.settings.local_mcp.clone());
-    #[cfg(desktop)]
-    let im_channels = crate::im_channel::ImChannelRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
 
     Self {
@@ -1297,8 +1248,6 @@ impl SessionManager {
       #[cfg(any(desktop, target_os = "android"))]
       cue_login_state: std::sync::Mutex::new(PendingCueLoginState::default()),
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
-      dot_oauth_pending: std::sync::Mutex::new(None),
-      gemini_browser_pending: std::sync::Mutex::new(None),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
       cue_listeners: std::sync::Mutex::new(HashMap::new()),
       cue_account_turn_locks: std::sync::Mutex::new(HashMap::new()),
@@ -1311,8 +1260,6 @@ impl SessionManager {
       browser_bridge,
       #[cfg(desktop)]
       local_mcp,
-      #[cfg(desktop)]
-      im_channels,
       self_hosted_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
@@ -1345,11 +1292,7 @@ impl SessionManager {
         recent_synced_cookie_keys: HashMap::new(),
         cue_browser_waiting_uuid: None,
         hark_browser_waiting_uuid: None,
-        dot_browser_waiting_uuid: None,
-        dot_oauth_authorize_url: None,
-        gemini_browser_waiting_uuid: None,
         xiaodou_pending_clear: HashSet::new(),
-        xiaodou_sms_pre_cookies: HashMap::new(),
         notice: loaded.startup_notice,
         modal_active: false,
         desktop_drawer_open: false,
@@ -2642,9 +2585,9 @@ impl SessionManager {
       account_errors,
       cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
-      dot_browser_waiting_uuid: locked.dot_browser_waiting_uuid.clone(),
-      dot_oauth_authorize_url: locked.dot_oauth_authorize_url.clone(),
-      gemini_browser_waiting_uuid: locked.gemini_browser_waiting_uuid.clone(),
+      dot_browser_waiting_uuid: None,
+      dot_oauth_authorize_url: None,
+      gemini_browser_waiting_uuid: None,
       official_relay_url: crate::sync_bundle::official_relay_url(),
       official_server_url: crate::self_hosted_sync::official_server_url(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
@@ -3789,6 +3732,44 @@ impl SessionManager {
     (orphan_paths, cold_subdirs)
   }
 
+  #[cfg(all(desktop, any(windows, test)))]
+  fn can_suspend_idle_windows_view(locked: &InnerState, key: &AccountKey, vid: u64, now: u64) -> bool {
+    locked.warm_pool.get(key).is_some_and(|entry| {
+      entry.view_instance_id == vid
+        && !entry.suspended.load(Ordering::SeqCst)
+        && entry.paint_ready
+        && entry.alive_flag.load(Ordering::SeqCst)
+        && entry.popup_label.is_none()
+        && entry.last_used_ms > 0
+        && now.saturating_sub(entry.last_used_ms) >= 180_000
+        && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(key)
+        && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == key)
+        && locked.in_flight_group_members.get(key).copied().unwrap_or(0) == 0
+        && !Self::group_needs_auth_members(locked).contains(key)
+    })
+  }
+
+  // Called while still holding the state lock after TrySuspend. A switch
+  // may complete while the asynchronous platform operation is outstanding.
+  // Return true only for a still-current view that needs reconciliation.
+  #[cfg(all(desktop, any(windows, test)))]
+  fn finish_idle_windows_suspend(
+    locked: &InnerState,
+    key: &AccountKey,
+    vid: u64,
+    now: u64,
+    suspended: bool,
+  ) -> bool {
+    let Some(entry) = locked.warm_pool.get(key).filter(|entry| {
+      entry.view_instance_id == vid && entry.alive_flag.load(Ordering::SeqCst)
+    }) else {
+      return false; // The view was replaced or closed; never restore it.
+    };
+    let still_idle = Self::can_suspend_idle_windows_view(locked, key, vid, now);
+    entry.suspended.store(still_idle && suspended, Ordering::SeqCst);
+    !still_idle
+  }
+
   #[cfg(desktop)]
   async fn reclaim_idle_desktop_webviews(&self, app: &AppHandle) {
     let now = now_ms();
@@ -3887,7 +3868,7 @@ impl SessionManager {
 
     #[cfg(windows)]
     {
-      let suspend_candidates: Vec<(AccountKey, String, u64, Arc<AtomicBool>)> = {
+      let suspend_candidates: Vec<(AccountKey, String, u64)> = {
         let locked = self.inner.lock().await;
         let needs_auth_members = Self::group_needs_auth_members(&locked);
         locked
@@ -3909,7 +3890,6 @@ impl SessionManager {
               k.clone(),
               entry.webview_label.clone(),
               entry.view_instance_id,
-              Arc::clone(&entry.suspended),
             )
           })
           .collect()
@@ -3927,7 +3907,7 @@ impl SessionManager {
   }
 })()"#;
 
-      for (key, wv_label, vid, suspended_flag) in suspend_candidates {
+      for (key, wv_label, vid) in suspend_candidates {
         let Some(wv) = app.get_webview(&wv_label) else {
           continue;
         };
@@ -3936,41 +3916,24 @@ impl SessionManager {
             continue;
           }
         }
-        let still_idle = {
-          let locked = self.inner.lock().await;
-          locked.warm_pool.get(&key).is_some_and(|entry| {
-            entry.view_instance_id == vid
-              && !entry.suspended.load(Ordering::SeqCst)
-              && entry.popup_label.is_none()
-              && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(&key)
-              && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == &key)
-              && locked.in_flight_group_members.get(&key).copied().unwrap_or(0) == 0
-          })
-        };
-        if !still_idle {
-          continue;
-        }
         {
           let locked = self.inner.lock().await;
-          locked.invalidate_webview_layout_cache(&wv.label());
-        }
-        let _ = wv.hide();
-        if platform::try_suspend_windows_webview(&wv).await {
-          let switched_back = {
-            let locked = self.inner.lock().await;
-            !locked.warm_pool.get(&key).is_some_and(|entry| {
-              entry.view_instance_id == vid
-                && entry.popup_label.is_none()
-                && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(&key)
-                && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == &key)
-                && locked.in_flight_group_members.get(&key).copied().unwrap_or(0) == 0
-            })
-          };
-          if switched_back {
-            platform::resume_windows_webview(&wv);
-          } else {
-            suspended_flag.store(true, Ordering::SeqCst);
+          if !Self::can_suspend_idle_windows_view(&locked, &key, vid, now_ms()) {
+            continue;
           }
+        }
+        // The layout has already hidden idle views. TrySuspend checks native
+        // visibility on the UI thread. Never issue a stale hide() here: a
+        // foreground switch could have shown this view after the check.
+        let suspended = platform::try_suspend_windows_webview(&wv).await;
+        let locked = self.inner.lock().await;
+        if Self::finish_idle_windows_suspend(&locked, &key, vid, now_ms(), suspended) {
+          // Reconcile on either success or failure (including timeout): the view
+          // became active while TrySuspend was in flight. Change the suspended
+          // flag and schedule visibility while serialized with account switches.
+          platform::resume_windows_webview(&wv);
+          locked.invalidate_webview_layout_cache(&wv_label);
+          Self::apply_desktop_layout_locked(app, &locked);
         }
       }
     }
@@ -4431,81 +4394,6 @@ impl SessionManager {
   pub async fn recompute_desktop_bounds(&self, app: &AppHandle) {
     let locked = self.inner.lock().await;
     Self::apply_desktop_layout_locked(app, &locked);
-  }
-
-  pub(super) async fn run_gemini_keepalive_tick(self: &Arc<Self>, app: &AppHandle) {
-    let targets: Vec<(AccountKey, Option<Url>, PathBuf)> = {
-      let locked = self.inner.lock().await;
-      locked
-        .store
-        .accounts
-        .iter()
-        .filter(|a| {
-          a.provider_id.is_gemini()
-            && a.auth_state == AuthState::Authenticated
-            && !crate::protocol_gemini::is_keepalive_paused(&a.uuid)
-        })
-        .filter_map(|a| {
-          let key = AccountKey {
-            provider_id: a.provider_id.clone(),
-            uuid: a.uuid.clone(),
-          };
-          if locked.store.pending_cleanup.contains(&key) {
-            return None;
-          }
-          let proxy = Self::resolve_account_effective_proxy(&locked.store, a)
-            .ok()
-            .flatten();
-          let pdir = locked.app_data_dir.join("profiles").join(&a.uuid);
-          Some((key, proxy, pdir))
-        })
-        .collect()
-    };
-
-    for (idx, (key, proxy_url, profile_dir)) in targets.into_iter().enumerate() {
-      if idx > 0 {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-      }
-      let Ok(cookie_header) = self.read_protocol_cookie_header_for_key(app, &key).await else {
-        continue;
-      };
-      let outcome = crate::protocol_gemini::keepalive_rotate_once(
-        &profile_dir,
-        &key.uuid,
-        proxy_url.as_ref(),
-        &cookie_header,
-      )
-      .await;
-      match outcome {
-        crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) => {
-          self
-            .apply_logged_out_state_with_reason(app, key, 0, "gemini_keepalive_auth_failed")
-            .await;
-        }
-        crate::protocol_gemini::GeminiRotateOutcome::TransientError(err) => {
-          let mut locked = self.inner.lock().await;
-          locked.account_page_errors.insert(key, format!("proxy:{err}"));
-          let snap = Self::snapshot_from_locked(&locked);
-          drop(locked);
-          self.emit_snapshot(app, &snap);
-        }
-        crate::protocol_gemini::GeminiRotateOutcome::Rotated(_)
-        | crate::protocol_gemini::GeminiRotateOutcome::Unchanged => {
-          let mut locked = self.inner.lock().await;
-          let should_clear = locked
-            .account_page_errors
-            .get(&key)
-            .is_some_and(|e| e.starts_with("proxy:"));
-          if should_clear {
-            locked.account_page_errors.remove(&key);
-            let snap = Self::snapshot_from_locked(&locked);
-            drop(locked);
-            self.emit_snapshot(app, &snap);
-          }
-        }
-        crate::protocol_gemini::GeminiRotateOutcome::RateLimited => {}
-      }
-    }
   }
 
   async fn build_local_diagnostic_meta(&self) -> (serde_json::Value, PathBuf) {

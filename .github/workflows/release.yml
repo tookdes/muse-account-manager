@@ -35,6 +35,7 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
       - run: npm ci
+      - run: node --test tests/*.test.mjs
       # Use the base config (no externally downloaded optional proxy sidecar).
       - run: npm run tauri -- build --ci --target x86_64-pc-windows-msvc --bundles nsis
       - name: Verify and stage PE installer
@@ -84,14 +85,14 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --lib "$test_name" -- --list | tee "$RUNNER_TEMP/muse-tests.txt"
           grep -F "$test_name: test" "$RUNNER_TEMP/muse-tests.txt"
           cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --lib "$test_name"
-          for test_name in software_render_ explicit_and_system_path_precedence_never_silently_fallback; do
+          for test_name in software_render_ explicit_and_system_path_precedence_never_silently_fallback idle_suspend_completion_does_not_hide_reactivated_windows_view; do
             grep -F "$test_name" <(cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --lib "$test_name" -- --list)
             cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --lib "$test_name"
           done
 
   ios:
     name: iOS arm64 unsigned IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -120,6 +121,7 @@ jobs:
             brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
           done
       - run: npm ci
+      - run: node --test tests/*.test.mjs
       - name: Build unsigned device IPA from source
         run: bash scripts/build-ios-ipa.sh
       - name: Verify and stage IPA
