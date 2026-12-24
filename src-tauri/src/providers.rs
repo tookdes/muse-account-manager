@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::sync::{OnceLock, RwLock};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -91,7 +90,13 @@ impl ProviderId {
     self.0.starts_with("custom-") && self.0.len() > "custom-".len()
   }
 
+  /// Live requests must never dispatch to retired account backends.
   pub fn parse(value: &str) -> Option<Self> {
+    value.trim().eq_ignore_ascii_case("muse").then(Self::muse)
+  }
+
+  /// Used only when decoding persisted data from the multi-provider application.
+  pub fn parse_stored(value: &str) -> Option<Self> {
     let clean = value.trim().to_ascii_lowercase();
     let id = Self(clean);
     if id.is_builtin() || id.is_external() {
@@ -146,25 +151,6 @@ impl ProviderSpec {
   }
 }
 
-fn builtin_web_provider(id: &str, name: &str, entry: &str, allowed_hosts: &[&str]) -> ProviderSpec {
-  let entry_url = Url::parse(entry).expect("valid built-in provider entry");
-  ProviderSpec {
-    info: ProviderInfo {
-      id: ProviderId(id.to_string()),
-      name: name.to_string(),
-      short_name: name.to_string(),
-      enabled: true,
-      status_text: "网页隔离".to_string(),
-      entry_url: entry.to_string(),
-      homepage_url: entry.to_string(),
-      callback_origins: vec![entry_url.origin().ascii_serialization()],
-      verified_methods: vec!["cookie".to_string()],
-      is_custom: false,
-    },
-    allowed_hosts: allowed_hosts.iter().map(ToString::to_string).collect(),
-  }
-}
-
 pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
   vec![
     ProviderSpec {
@@ -210,258 +196,31 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "idmsa.apple.com".to_string(),
       ],
     },
-    builtin_web_provider("instinct", "Instinct", "https://app.instinct.com/", &["instinct.com"]),
-    builtin_web_provider(
-      "grok",
-      "Grok Bot",
-      "https://x.com/i/chat",
-      &[
-        "x.com", "twitter.com", "grok.com", "x.ai", "cursor.com", "accounts.google.com",
-        "appleid.apple.com", "idmsa.apple.com", "github.com",
-      ],
-    ),
-    ProviderSpec {
-      info: ProviderInfo {
-        id: ProviderId::hark(),
-        name: "Hark".to_string(),
-        short_name: "Hark".to_string(),
-        enabled: true,
-        status_text: "已启用".to_string(),
-        entry_url: "https://app.hark.com/".to_string(),
-        homepage_url: "https://hark.com/".to_string(),
-        callback_origins: vec![
-          "https://app.hark.com".to_string(),
-          "https://hark.com".to_string(),
-        ],
-        verified_methods: vec![
-          "email".to_string(),
-          "phone".to_string(),
-          "apple".to_string(),
-        ],
-        is_custom: false,
-      },
-      allowed_hosts: vec![
-        "app.hark.com".to_string(),
-        "hark.com".to_string(),
-        "hark.ai".to_string(),
-        "assets.hark.com".to_string(),
-        "e2b.dev".to_string(),
-        "e2b.app".to_string(),
-        "daytona.io".to_string(),
-        "browserbase.com".to_string(),
-        "livekit.cloud".to_string(),
-        "novnc.com".to_string(),
-        "appleid.apple.com".to_string(),
-        "idmsa.apple.com".to_string(),
-      ],
-    },
-    ProviderSpec {
-      info: ProviderInfo {
-        id: ProviderId::cue(),
-        name: "Cue · Manus".to_string(),
-        short_name: "Cue".to_string(),
-        enabled: true,
-        status_text: "已启用".to_string(),
-        entry_url: "https://cue.im/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=https%3A%2F%2Fcue.im%2Flogin-success%3FdesktopAgents%3D1%26agentsScheme%3Dcuedev".to_string(),
-        homepage_url: "https://cue.im/".to_string(),
-        callback_origins: vec![
-          "https://cue.im".to_string(),
-          "https://www.cue.im".to_string(),
-          "https://manus.im".to_string(),
-          "https://www.manus.im".to_string(),
-        ],
-        verified_methods: vec![
-          "email".to_string(),
-          "google".to_string(),
-          "apple".to_string(),
-        ],
-        is_custom: false,
-      },
-      allowed_hosts: vec![
-        "cue.im".to_string(),
-        "manus.im".to_string(),
-        "api.manus.im".to_string(),
-        "manuscdn.com".to_string(),
-        "manus.space".to_string(),
-        "appleid.apple.com".to_string(),
-        "idmsa.apple.com".to_string(),
-      ],
-    },
-    ProviderSpec {
-      info: ProviderInfo {
-        id: ProviderId::xiaodou(),
-        name: "小豆 · 豆包".to_string(),
-        short_name: "小豆".to_string(),
-        enabled: true,
-        status_text: "已启用".to_string(),
-        entry_url: "https://www.doubao.com/".to_string(),
-        homepage_url: "https://www.doubao.com/".to_string(),
-        callback_origins: vec![
-          "https://www.doubao.com".to_string(),
-          "https://doubao.com".to_string(),
-        ],
-        verified_methods: vec![
-          "phone".to_string(),
-          "douyin".to_string(),
-          "cookie".to_string(),
-        ],
-        is_custom: false,
-      },
-      allowed_hosts: vec![
-        "doubao.com".to_string(),
-        "bytedance.com".to_string(),
-        "snssdk.com".to_string(),
-        "feishu.cn".to_string(),
-        "douyin.com".to_string(),
-        "byteimg.com".to_string(),
-        "bytednsdoc.com".to_string(),
-        "bytegecko.com".to_string(),
-        "cmpassport.com".to_string(),
-        "zjbyte.com".to_string(),
-        "zijieapi.com".to_string(),
-        "toutiao.com".to_string(),
-      ],
-    },
-    ProviderSpec {
-      info: ProviderInfo {
-        id: ProviderId::dot(),
-        name: "ChatGPT · Dot".to_string(),
-        short_name: "Dot".to_string(),
-        enabled: true,
-        status_text: "已启用".to_string(),
-        entry_url: "https://chatgpt.com/dots".to_string(),
-        homepage_url: "https://chatgpt.com/dots".to_string(),
-        callback_origins: vec![
-          "https://chatgpt.com".to_string(),
-          "https://chat.openai.com".to_string(),
-        ],
-        verified_methods: vec![
-          "email".to_string(),
-          "google".to_string(),
-          "apple".to_string(),
-          "cookie".to_string(),
-        ],
-        is_custom: false,
-      },
-      allowed_hosts: vec![
-        "chatgpt.com".to_string(),
-        "chat.openai.com".to_string(),
-        "openai.com".to_string(),
-        "auth.openai.com".to_string(),
-        "auth0.openai.com".to_string(),
-        "codex-cloud-backend.chatgpt.com".to_string(),
-        "oaistatic.com".to_string(),
-        "oaiusercontent.com".to_string(),
-        "cdn.oaistatic.com".to_string(),
-        "appleid.apple.com".to_string(),
-        "idmsa.apple.com".to_string(),
-      ],
-    },
-    ProviderSpec {
-      info: ProviderInfo {
-        id: ProviderId::gemini(),
-        name: "Gemini · Google".to_string(),
-        short_name: "Gemini".to_string(),
-        enabled: true,
-        status_text: "暂未支持".to_string(),
-        entry_url: "https://gemini.google.com/app".to_string(),
-        homepage_url: "https://gemini.google.com/app".to_string(),
-        callback_origins: vec!["https://gemini.google.com".to_string()],
-        verified_methods: vec!["cookie".to_string()],
-        is_custom: false,
-      },
-      allowed_hosts: vec![
-        "gemini.google.com".to_string(),
-        "google.com".to_string(),
-        "accounts.google.com".to_string(),
-        "googleusercontent.com".to_string(),
-        "lh3.googleusercontent.com".to_string(),
-        "content-push.googleapis.com".to_string(),
-      ],
-    },
   ]
 }
 
-static CUSTOM_PROVIDERS_REGISTRY: OnceLock<RwLock<Vec<ProviderSpec>>> = OnceLock::new();
-
-fn custom_registry() -> &'static RwLock<Vec<ProviderSpec>> {
-  CUSTOM_PROVIDERS_REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
-}
-
-pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
-  let specs = records
-    .iter()
-    .filter_map(|rec| {
-      let id = ProviderId::parse(&rec.id).filter(|p| p.is_custom())?;
-      let parsed = Url::parse(rec.entry_url.trim()).ok()?;
-      if parsed.scheme() != "https" {
-        return None;
-      }
-      let host = parsed.host_str()?.trim().to_ascii_lowercase();
-      if host.is_empty() {
-        return None;
-      }
-      let origin = parsed.origin().ascii_serialization();
-      let mut allowed = vec![host];
-      for extra in &rec.allowed_hosts {
-        let clean = extra.trim().trim_start_matches('.').to_ascii_lowercase();
-        if !clean.is_empty() && !allowed.contains(&clean) {
-          allowed.push(clean);
-        }
-      }
-      if !allowed.iter().any(|h| h == "*") {
-        allowed.push("*".to_string());
-      }
-      let short_name = if rec.short_name.trim().is_empty() {
-        rec.name.trim().to_string()
-      } else {
-        rec.short_name.trim().to_string()
-      };
-      Some(ProviderSpec {
-        info: ProviderInfo {
-          id,
-          name: rec.name.trim().to_string(),
-          short_name,
-          enabled: true,
-          status_text: "自定义站点".to_string(),
-          entry_url: parsed.to_string(),
-          homepage_url: origin.clone(),
-          callback_origins: vec![origin],
-          verified_methods: vec!["email".to_string(), "cookie".to_string()],
-          is_custom: true,
-        },
-        allowed_hosts: allowed,
-      })
-    })
-    .collect::<Vec<_>>();
-  if let Ok(mut guard) = custom_registry().write() {
-    *guard = specs;
-  }
-}
-
 pub fn resolve_provider(id: &ProviderId) -> Option<ProviderSpec> {
-  if id.is_builtin() {
-    return builtin_provider_specs()
-      .into_iter()
-      .find(|p| &p.info.id == id);
-  }
-  if id.is_custom() {
-    if let Ok(guard) = custom_registry().read() {
-      return guard.iter().find(|p| &p.info.id == id).cloned();
-    }
-  }
-  None
+  if !id.is_muse() { return None; }
+  builtin_provider_specs().into_iter().next()
 }
 
 pub fn all_provider_infos() -> Vec<ProviderInfo> {
-  let mut list: Vec<ProviderInfo> = builtin_provider_specs()
-    .into_iter()
-    .map(|p| p.info)
-    .collect();
-  if let Ok(guard) = custom_registry().read() {
-    list.extend(guard.iter().map(|p| p.info.clone()));
+  builtin_provider_specs().into_iter().map(|spec| spec.info).collect()
+}
+
+#[cfg(test)]
+mod provider_scope_tests {
+  use super::*;
+  #[test]
+  fn live_registry_only_accepts_muse_while_migrations_still_read_old_ids() {
+    assert_eq!(all_provider_infos().len(), 1);
+    assert_eq!(ProviderId::parse(" Muse "), Some(ProviderId::muse()));
+    for id in ["cue", "hark", "dot", "gemini", "custom-site", "api", "cli"] {
+      let old = ProviderId::parse_stored(id).unwrap();
+      assert!(ProviderId::parse(id).is_none());
+      assert!(resolve_provider(&old).is_none());
+    }
   }
-  list
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

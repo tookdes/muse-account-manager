@@ -1,31 +1,24 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use serde_json::Value;
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const LOG_FILE_NAME: &str = "diagnostics.log";
 const LOG_BACKUP_NAME: &str = "diagnostics.log.1";
-const INSTALL_ID_FILE: &str = "install_id";
 const MAX_LOG_FILE_BYTES: u64 = 512 * 1024;
 const MAX_RING_LINES: usize = 600;
 const MAX_LINE_CHARS: usize = 600;
-const MAX_FEATURE_MAP_KEYS: usize = 128;
 
-static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(true);
 static STATE: OnceLock<ObservabilityState> = OnceLock::new();
 static PANIC_HOOK_ONCE: Once = Once::new();
 
 struct ObservabilityState {
   app_data_dir: PathBuf,
-  install_id: String,
   log_lock: Mutex<VecDeque<String>>,
-  feature_counts: Mutex<HashMap<String, u32>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,23 +381,6 @@ pub fn sanitize_diagnostic_text(input: &str) -> String {
   lines_out.join("\n")
 }
 
-fn load_or_create_install_id(dir: &Path) -> String {
-  let path = dir.join(INSTALL_ID_FILE);
-  if let Ok(raw) = fs::read_to_string(&path) {
-    let clean = raw.trim();
-    if (8..=64).contains(&clean.len())
-      && clean
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-      return clean.to_string();
-    }
-  }
-  let generated = Uuid::new_v4().hyphenated().to_string();
-  let _ = fs::write(&path, &generated);
-  generated
-}
-
 fn load_recent_lines_from_disk(path: &Path) -> VecDeque<String> {
   let mut ring = VecDeque::with_capacity(MAX_RING_LINES);
   let Ok(raw) = fs::read_to_string(path) else {
@@ -445,39 +421,14 @@ fn install_panic_hook_once() {
 pub fn init(app_data_dir: PathBuf) {
   let _ = fs::create_dir_all(&app_data_dir);
   let _ = STATE.get_or_init(|| {
-    let install_id = load_or_create_install_id(&app_data_dir);
     let log_path = app_data_dir.join(LOG_FILE_NAME);
     let initial_ring = load_recent_lines_from_disk(&log_path);
     ObservabilityState {
       app_data_dir,
-      install_id,
       log_lock: Mutex::new(initial_ring),
-      feature_counts: Mutex::new(HashMap::new()),
     }
   });
   install_panic_hook_once();
-}
-
-pub fn get_install_id() -> String {
-  STATE
-    .get()
-    .map(|s| s.install_id.clone())
-    .unwrap_or_else(|| "uninitialized-install".to_string())
-}
-
-pub fn set_telemetry_enabled(enabled: bool) {
-  TELEMETRY_ENABLED.store(enabled, Ordering::Relaxed);
-  if !enabled {
-    if let Some(st) = STATE.get() {
-      if let Ok(mut map) = st.feature_counts.lock() {
-        map.clear();
-      }
-    }
-  }
-}
-
-pub fn is_telemetry_enabled() -> bool {
-  TELEMETRY_ENABLED.load(Ordering::Relaxed)
 }
 
 fn format_log_line(level: &str, category: &str, message: &str) -> String {
@@ -590,58 +541,6 @@ pub fn read_sanitized_logs(max_bytes: usize) -> (String, usize) {
   (capped, line_count)
 }
 
-pub fn is_valid_feature_name(raw: &str) -> bool {
-  let clean = raw.trim();
-  (1..=64).contains(&clean.len())
-    && clean
-      .bytes()
-      .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-pub fn record_feature(feature: &str) {
-  if !is_telemetry_enabled() {
-    return;
-  }
-  let clean = feature.trim();
-  if !is_valid_feature_name(clean) {
-    return;
-  }
-  let Some(st) = STATE.get() else {
-    return;
-  };
-  let Ok(mut map) = st.feature_counts.lock() else {
-    return;
-  };
-  if map.len() >= MAX_FEATURE_MAP_KEYS && !map.contains_key(clean) {
-    return;
-  }
-  let entry = map.entry(clean.to_string()).or_insert(0);
-  *entry = entry.saturating_add(1);
-}
-
-fn take_pending_features(st: &ObservabilityState) -> HashMap<String, u32> {
-  let Ok(mut map) = st.feature_counts.lock() else {
-    return HashMap::new();
-  };
-  std::mem::take(&mut *map)
-}
-
-fn restore_pending_features(st: &ObservabilityState, failed: HashMap<String, u32>) {
-  if !is_telemetry_enabled() || failed.is_empty() {
-    return;
-  }
-  let Ok(mut map) = st.feature_counts.lock() else {
-    return;
-  };
-  for (k, v) in failed {
-    if map.len() >= MAX_FEATURE_MAP_KEYS && !map.contains_key(&k) {
-      continue;
-    }
-    let entry = map.entry(k).or_insert(0);
-    *entry = entry.saturating_add(v);
-  }
-}
-
 pub fn normalized_platform_name() -> &'static str {
   if cfg!(target_os = "macos") {
     "macos"
@@ -660,112 +559,6 @@ pub fn normalized_platform_name() -> &'static str {
 
 pub fn os_info_label() -> String {
   format!("{} / {}", normalized_platform_name(), std::env::consts::ARCH)
-}
-
-pub async fn flush_telemetry_once(
-  base_url: &str,
-  access_token: Option<&str>,
-  is_pro: bool,
-  locale: &str,
-) -> Result<usize, String> {
-  if !is_telemetry_enabled() {
-    return Ok(0);
-  }
-  let Some(st) = STATE.get() else {
-    return Ok(0);
-  };
-  let pending = take_pending_features(st);
-  let events: Vec<Value> = pending
-    .iter()
-    .map(|(feature, count)| json!({ "feature": feature, "count": count }))
-    .collect();
-  let count_len = events.len();
-  let clean_base = base_url.trim().trim_end_matches('/');
-  let url = format!("{clean_base}/v1/telemetry/batch");
-
-  let client = crate::platform::new_reqwest_client_builder_with_alpn(true)
-    .timeout(Duration::from_secs(8))
-    .build()
-    .map_err(|e| format!("创建遥测 HTTP 客户端失败: {e}"))?;
-
-  let mut req = client.post(&url).json(&json!({
-    "installId": st.install_id,
-    "platform": normalized_platform_name(),
-    "arch": std::env::consts::ARCH,
-    "osVersion": os_info_label(),
-    "appVersion": env!("CARGO_PKG_VERSION"),
-    "locale": locale,
-    "isPro": is_pro,
-    "events": events,
-  }));
-  if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
-    req = req.bearer_auth(tok);
-  }
-
-  match req.send().await {
-    Ok(resp) if resp.status().is_success() => Ok(count_len),
-    Ok(resp) => {
-      restore_pending_features(st, pending);
-      Err(format!("遥测上报 HTTP {}", resp.status().as_u16()))
-    }
-    Err(err) => {
-      restore_pending_features(st, pending);
-      Err(format!("遥测上报失败: {err}"))
-    }
-  }
-}
-
-pub async fn submit_diagnostic_report_to_server(
-  base_url: &str,
-  access_token: Option<&str>,
-  summary: &str,
-  meta: &Value,
-  logs: &str,
-) -> Result<String, String> {
-  let clean_base = base_url.trim().trim_end_matches('/');
-  let url = format!("{clean_base}/v1/diagnostics/report");
-
-  let client = crate::platform::new_reqwest_client_builder_with_alpn(true)
-    .timeout(Duration::from_secs(15))
-    .build()
-    .map_err(|e| format!("创建日志上报 HTTP 客户端失败: {e}"))?;
-
-  let clean_summary = sanitize_diagnostic_text(summary);
-  let clean_logs = sanitize_diagnostic_text(logs);
-  let mut req = client.post(&url).json(&json!({
-    "installId": get_install_id(),
-    "platform": normalized_platform_name(),
-    "appVersion": env!("CARGO_PKG_VERSION"),
-    "osInfo": os_info_label(),
-    "summary": clean_summary.chars().take(500).collect::<String>(),
-    "meta": meta,
-    "logs": clean_logs,
-  }));
-  if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
-    req = req.bearer_auth(tok);
-  }
-
-  let resp = req.send().await.map_err(|e| format!("日志上报网络失败: {e}"))?;
-  let status = resp.status();
-  let body_text = resp.text().await.unwrap_or_default();
-  if !status.is_success() {
-    let msg = serde_json::from_str::<Value>(&body_text)
-      .ok()
-      .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(ToString::to_string))
-      .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-    return Err(format!("日志上报失败: {msg}"));
-  }
-
-  let parsed: Value = serde_json::from_str(&body_text)
-    .map_err(|_| "日志上报响应格式异常".to_string())?;
-  let report_id = parsed
-    .get("reportId")
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .ok_or_else(|| "服务端未返回工单号".to_string())?
-    .to_string();
-  Ok(report_id)
 }
 
 #[cfg(test)]
@@ -810,39 +603,11 @@ paths /Users/ldjx/Library/Application Support /home/bob/data C:\\Users\\Administ
   }
 
   #[test]
-  fn ring_buffer_and_telemetry_aggregation_work() {
-    let dir = std::env::temp_dir().join(format!("maam-obs-test-{}", Uuid::new_v4().simple()));
-    let st = ObservabilityState {
-      app_data_dir: dir.clone(),
-      install_id: load_or_create_install_id(&dir),
-      log_lock: Mutex::new(VecDeque::new()),
-      feature_counts: Mutex::new(HashMap::new()),
-    };
-    let _ = fs::create_dir_all(&dir);
-
-    for idx in 0..10 {
-      let line = format_log_line("INFO", "test", &format!("event-{idx} user=a@b.com"));
-      st.log_lock.lock().unwrap().push_back(line);
-    }
-    let joined = st.log_lock.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
-    assert!(!joined.contains("a@b.com"));
-    let tail = truncate_tail_utf8(&joined, 80);
-    assert!(tail.len() <= 80);
-    assert!(tail.contains("event-9"));
-
-    {
-      let mut map = st.feature_counts.lock().unwrap();
-      map.insert("chat.direct.send".to_string(), 3);
-    }
-    let taken = take_pending_features(&st);
-    assert_eq!(taken.get("chat.direct.send"), Some(&3));
-    assert!(st.feature_counts.lock().unwrap().is_empty());
-
-    TELEMETRY_ENABLED.store(true, Ordering::Relaxed);
-    restore_pending_features(&st, taken);
-    assert_eq!(st.feature_counts.lock().unwrap().get("chat.direct.send"), Some(&3));
-
-    let _ = fs::remove_dir_all(&dir);
+  fn local_ring_redacts_and_truncates_utf8() {
+    let entry = format_log_line("INFO", "test", "event 中文 alice@example.com");
+    assert!(!entry.contains("alice@example.com"));
+    assert!(entry.contains("中文"));
+    assert!(truncate_tail_utf8(&entry, 13).len() <= 13);
   }
 
   #[test]

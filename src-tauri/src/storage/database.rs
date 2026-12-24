@@ -35,7 +35,24 @@ struct Database {
   index: Index,
 }
 
+/// Non-Muse data belongs to the original multi-provider app. Do not expose it
+/// to the UI, background jobs, sync or network paths. In SQLite we remove its
+/// keys from the differential writer's *ownership index*: merely filtering
+/// the live vectors would otherwise DELETE every hidden row on the next save.
+#[derive(Default)]
+struct Dormant {
+  active: bool,
+  profiles: HashSet<String>,
+  groups: HashSet<String>,
+  pending: Vec<AccountKey>,
+  last: Option<AccountKey>,
+  im: Vec<ImChannelConfig>,
+  // JSON fallback rewrites a complete file (unlike SQLite).
+  json: Option<Box<AccountsStoreFile>>,
+}
+
 pub struct AccountStorage {
+  dormant: Dormant,
   database: Option<Mutex<Database>>,
   legacy: Option<PathBuf>,
   error: Option<String>,
@@ -405,7 +422,7 @@ fn prepare_topics(store: &mut AccountsStoreFile) {
   }
 }
 
-fn recover_interrupted(store: &mut AccountsStoreFile) -> bool {
+pub(super) fn recover_interrupted(store: &mut AccountsStoreFile) -> bool {
   let mut changed = false;
   let groups = store.group_chats.iter_mut().flat_map(|group| &mut group.messages);
   let direct = store.cue_direct_chats.iter_mut().flat_map(|chat| {
@@ -514,11 +531,7 @@ impl Database {
       }
       trim_cache(&mut store);
     }
-    let mut database = Self { connection, index };
-    if recover_interrupted(&mut store) {
-      database.save(&mut store, MessageWrites::All)?;
-    }
-    Ok((database, store))
+    Ok((Self { connection, index }, store))
   }
 
   fn save(&mut self, store: &mut AccountsStoreFile, messages: MessageWrites<'_>) -> DbResult<()> {
@@ -541,7 +554,7 @@ impl AccountStorage {
     let directory = legacy.parent().unwrap_or_else(|| Path::new("."));
     match Database::open(directory) {
       Ok((database, store)) => (
-        Self { database: Some(Mutex::new(database)), legacy: None, error: None }, store, None
+        Self { dormant: Dormant::default(), database: Some(Mutex::new(database)), legacy: None, error: None }, store, None
       ),
       Err(error) => {
         let database = directory.join("accounts.db");
@@ -555,21 +568,80 @@ impl AccountStorage {
           Err(_) => false,
         };
         if uninitialized && matches!(directory.join("accounts.json.bak").try_exists(), Ok(false)) {
-          if let Ok(mut store) = read_legacy(legacy) {
-            recover_interrupted(&mut store);
+          if let Ok(store) = read_legacy(legacy) {
             return (
-              Self { database: None, legacy: Some(legacy.to_path_buf()), error: None }, store,
+              Self { dormant: Dormant::default(), database: None, legacy: Some(legacy.to_path_buf()), error: None }, store,
               Some(format!("数据迁移未完成，暂用原存储，下次启动自动重试：{error}")),
             );
           }
         }
         let notice = format!("无法加载本地账号数据，已停止写入并保留原文件：{error}");
         (
-          Self { database: None, legacy: None, error: Some(notice.clone()) },
+          Self { dormant: Dormant::default(), database: None, legacy: None, error: Some(notice.clone()) },
           AccountsStoreFile::default(), Some(notice),
         )
       }
     }
+  }
+
+  pub(super) fn activate_muse_scope(&mut self, store: &mut AccountsStoreFile) {
+    let mut d = Dormant { active: true, ..Dormant::default() };
+    d.profiles.extend(store.accounts.iter().filter(|a| !a.provider_id.is_muse()).map(|a| a.uuid.to_ascii_lowercase()));
+    d.profiles.extend(store.pending_cleanup.iter().filter(|k| !k.provider_id.is_muse()).map(|k| k.uuid.to_ascii_lowercase()));
+    d.groups.extend(store.group_chats.iter().filter(|g| !g.is_muse_only()).map(|g| g.id.clone()));
+    if store.accounts.iter().any(|a| a.provider_id.is_muse() && d.profiles.contains(&a.uuid.to_ascii_lowercase()))
+      || store.pending_cleanup.iter().any(|k| k.provider_id.is_muse() && d.profiles.contains(&k.uuid.to_ascii_lowercase()))
+    {
+      // Profile directories are keyed by UUID alone. Never pick a winner or
+      // delete another provider's cookie store if a legacy DB has a collision.
+      self.error = Some("Muse 与旧渠道共用账号 UUID，请先在原版中解决归属冲突；未修改账号数据".into());
+    }
+    if self.legacy.is_some() {
+      let mut hidden = store.clone();
+      hidden.accounts.retain(|a| !a.provider_id.is_muse());
+      hidden.group_chats.retain(|g| d.groups.contains(&g.id));
+      hidden.cue_direct_chats.retain(|c| !c.provider_id.as_ref().is_some_and(ProviderId::is_muse));
+      d.json = Some(Box::new(hidden));
+    }
+    d.pending = store.pending_cleanup.iter().filter(|k| !k.provider_id.is_muse()).cloned().collect();
+    store.pending_cleanup.retain(|k| k.provider_id.is_muse());
+    if store.last_committed.as_ref().is_some_and(|k| !k.provider_id.is_muse()) {
+      d.last = store.last_committed.take();
+    }
+    d.im = std::mem::take(&mut store.settings.im_channels);
+    store.accounts.retain(|a| a.provider_id.is_muse());
+    store.external_agents.clear();
+    store.custom_providers.clear();
+    store.group_chats.retain(|g| !d.groups.contains(&g.id));
+    store.cue_direct_chats.retain(|c| c.provider_id.as_ref().is_some_and(ProviderId::is_muse));
+
+    if let Some(database) = self.database.as_mut().and_then(|m| m.get_mut().ok()) {
+      let visible_owner = |owner: &str| {
+        owner.strip_prefix("group:").is_some_and(|id| !d.groups.contains(id)) || owner.starts_with("direct:muse:")
+      };
+      database.index.starts.retain(|owner, _| visible_owner(owner));
+      database.index.rows.retain(|(table, owner, id), _| match *table {
+        "accounts" | "conversations" => id.starts_with("muse:"),
+        "topics" => owner.starts_with("muse:"),
+        "groups" => !d.groups.contains(id),
+        "group_members" => !d.groups.contains(owner),
+        "messages" | "tasks" => visible_owner(owner),
+        "external_agents" | "custom_providers" => false,
+        _ => true,
+      });
+    }
+    self.dormant = d;
+  }
+
+  pub(crate) fn reserved_profile_ids(&self) -> impl Iterator<Item = &String> {
+    self.dormant.profiles.iter()
+  }
+  pub(crate) fn profile_reserved(&self, uuid: &str) -> bool {
+    let key = normalize_uuid(uuid).unwrap_or_else(|| uuid.trim().to_ascii_lowercase());
+    self.dormant.profiles.contains(&key)
+  }
+  pub(crate) fn group_reserved(&self, id: &str) -> bool {
+    self.dormant.groups.contains(id)
   }
 
   pub fn error(&self) -> Option<&str> {
@@ -607,13 +679,13 @@ impl AccountStorage {
     let database = self.database.as_ref()?.lock().ok()?;
     let mut statement = database
       .connection
-      .prepare_cached("SELECT payload FROM messages WHERE instr(payload, ?1) > 0")
+      .prepare_cached("SELECT owner,payload FROM messages WHERE instr(payload, ?1) > 0")
       .ok()?;
     let mut rows = statement.query([safe_name]).ok()?;
     while let Ok(Some(row)) = rows.next() {
-      let Ok(payload) = row.get::<_, String>(0) else {
-        continue;
-      };
+      let Ok(owner) = row.get::<_, String>(0) else { continue; };
+      if !database.index.starts.contains_key(&owner) { continue; }
+      let Ok(payload) = row.get::<_, String>(1) else { continue; };
       let Ok(message) = serde_json::from_str::<GroupChatMessage>(&payload) else {
         continue;
       };
@@ -674,14 +746,38 @@ impl AccountStorage {
   }
 
   pub fn save(&mut self, store: &mut AccountsStoreFile, messages: MessageWrites<'_>) -> Result<(), String> {
-    if let Some(database) = &mut self.database {
-      return database.get_mut().map_err(|_| "数据库状态异常".to_string())?
-        .save(store, messages).map_err(|error| format!("保存本地数据失败：{error}"));
-    }
-    if let Some(legacy) = &self.legacy {
-      return save_store_atomic(legacy, store);
-    }
-    Err(self.error.clone().unwrap_or_else(|| "本地存储不可用".to_string()))
+    if let Some(error) = &self.error { return Err(error.clone()); }
+    // Session metadata and IM preferences share rows with Muse. Restore their
+    // dormant portions only while serializing, even when the write fails.
+    let active_pending_len = store.pending_cleanup.len();
+    store.pending_cleanup.extend_from_slice(&self.dormant.pending);
+    let last = store.last_committed.clone();
+    if last.is_none() { store.last_committed.clone_from(&self.dormant.last); }
+    if self.dormant.active { std::mem::swap(&mut store.settings.im_channels, &mut self.dormant.im); }
+    let result = if let Some(database) = &mut self.database {
+      match database.get_mut() {
+        Ok(database) => database.save(store, messages).map_err(|e| format!("保存本地数据失败：{e}")),
+        Err(_) => Err("数据库状态异常".to_string()),
+      }
+    } else if let Some(legacy) = &self.legacy {
+      if let Some(hidden) = &self.dormant.json {
+        let mut complete = store.clone();
+        complete.accounts.extend_from_slice(&hidden.accounts);
+        complete.group_chats.extend_from_slice(&hidden.group_chats);
+        complete.cue_direct_chats.extend_from_slice(&hidden.cue_direct_chats);
+        complete.external_agents.clone_from(&hidden.external_agents);
+        complete.custom_providers.clone_from(&hidden.custom_providers);
+        save_store_atomic(legacy, &complete)
+      } else {
+        save_store_atomic(legacy, store)
+      }
+    } else {
+      Err("本地存储不可用".to_string())
+    };
+    if self.dormant.active { std::mem::swap(&mut store.settings.im_channels, &mut self.dormant.im); }
+    store.last_committed = last;
+    store.pending_cleanup.truncate(active_pending_len);
+    result
   }
 }
 
@@ -750,6 +846,52 @@ mod tests {
       automation: Default::default(),
       muse_session_mode: None,
     }
+  }
+
+  #[test]
+  fn muse_scope_preserves_dormant_sqlite_rows_and_pending_profiles_on_every_save() {
+    let dir = TempDir::new("muse-scope");
+    let legacy = dir.0.join("accounts.json");
+    let (mut db, mut full, _) = AccountStorage::open(&legacy);
+    let record = |provider: &str, uuid: &str| -> AccountRecord {
+      serde_json::from_value(serde_json::json!({
+        "providerId":provider, "uuid":uuid, "alias":provider, "createdAtMs":1
+      })).unwrap()
+    };
+    let m = "00000000-0000-4000-a000-000000000001";
+    let h = "00000000-0000-4000-a000-000000000002";
+    let foreign = AccountKey { provider_id:ProviderId::hark(), uuid:h.into() };
+    let mut mixed = make_group("mixed", vec![make_msg("m1", "assistant", "", GroupReplyStatus::Queued)]);
+    mixed.members = vec![foreign.clone(), AccountKey {provider_id:ProviderId::muse(), uuid:m.into()}];
+    full.accounts = vec![record("hark",h),record("muse",m)];
+    full.group_chats = vec![mixed, make_group("mine",vec![make_msg("m2","assistant","",GroupReplyStatus::Queued)])];
+    full.pending_cleanup.push(foreign.clone());
+    full.settings.im_channels.push(serde_json::from_value(serde_json::json!({
+      "id":"legacy","name":"legacy","kind":"qq_bot"
+    })).unwrap());
+    db.save(&mut full, MessageWrites::All).unwrap();
+    drop(db);
+    let sql = Connection::open(dir.0.join("accounts.db")).unwrap();
+    sql.execute("UPDATE accounts SET payload=json_set(payload,'$.futureField','preserve') WHERE id=?1", [format!("hark:{h}")]).unwrap();
+    let original: String = sql.query_row("SELECT payload FROM accounts WHERE id=?1", [format!("hark:{h}")], |r| r.get(0)).unwrap();
+    let mut live = load_or_migrate_store(&legacy);
+    assert!(live.storage.error().is_none());
+    assert_eq!(live.store.accounts.len(),1);
+    assert!(live.store.accounts[0].provider_id.is_muse());
+    assert!(live.store.settings.im_channels.is_empty() && live.store.pending_cleanup.is_empty());
+    assert!(live.storage.profile_reserved(h) && live.storage.group_reserved("mixed"));
+    assert_eq!(live.store.group_chats.len(),1);
+    assert_eq!(live.store.group_chats[0].messages[0].status, GroupReplyStatus::Error);
+    live.store.accounts[0].quota_percent = Some(87);
+    live.storage.save(&mut live.store,MessageWrites::All).unwrap();
+    drop(live);
+    let after: String = sql.query_row("SELECT payload FROM accounts WHERE id=?1", [format!("hark:{h}")], |r| r.get(0)).unwrap();
+    assert_eq!(after, original, "including unknown fields");
+    let (_, restored, _) = AccountStorage::open(&legacy);
+    assert!(restored.pending_cleanup.contains(&foreign));
+    assert_eq!(restored.settings.im_channels[0].id,"legacy");
+    assert_eq!(restored.group_chats.iter().find(|g| g.id=="mixed").unwrap().messages[0].status, GroupReplyStatus::Queued);
+    assert_eq!(restored.accounts.iter().find(|a| a.uuid==m).unwrap().quota_percent,Some(87));
   }
 
   #[test]
@@ -855,9 +997,10 @@ mod tests {
     storage.save(&mut store, MessageWrites::All).unwrap();
     drop(storage);
 
-    let (reopened, restored, notice) = AccountStorage::open(&legacy);
-    assert!(notice.is_none());
-    assert_eq!(reopened.history_starts().get("group:g1").copied(), Some(5));
+    let loaded = load_or_migrate_store(&legacy);
+    assert!(loaded.storage.error().is_none());
+    assert_eq!(loaded.storage.history_starts().get("group:g1").copied(), Some(5));
+    let restored = loaded.store;
     let recovered = restored.group_chats[0]
       .messages
       .iter()

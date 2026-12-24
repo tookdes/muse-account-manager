@@ -506,7 +506,7 @@ pub fn normalize_local_brain_agent_keys(raw: &[String]) -> Vec<String> {
       || (!matches!(
         clean_prefix,
         "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "api" | "cli"
-      ) && crate::providers::ProviderId::parse(clean_prefix).is_none())
+      ) && crate::providers::ProviderId::parse_stored(clean_prefix).is_none())
     {
       continue;
     }
@@ -777,8 +777,6 @@ pub struct AppSettings {
   pub minimize_to_tray: bool,
   #[serde(default)]
   pub prevent_sleep: bool,
-  #[serde(default = "default_true")]
-  pub telemetry_enabled: bool,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
@@ -858,7 +856,6 @@ impl Default for AppSettings {
     Self {
       minimize_to_tray: true,
       prevent_sleep: false,
-      telemetry_enabled: true,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
@@ -1686,6 +1683,16 @@ pub struct GroupChatRecord {
 }
 
 impl GroupChatRecord {
+  /// Mixed-provider groups remain archived as a whole, not silently rewritten with missing members.
+  pub(crate) fn is_muse_only(&self) -> bool {
+    self.members.iter().all(|k| k.provider_id.is_muse())
+      && self.commander.as_ref().is_none_or(|k| k.provider_id.is_muse())
+      && self.member_roles.iter().all(|r| r.member.provider_id.is_muse())
+      && self.thread_bindings.iter().all(|b| b.member.provider_id.is_muse())
+      && self.relay_templates.iter().flat_map(|t| &t.steps).all(|s| s.member.provider_id.is_muse())
+      && self.task_cards.iter().all(|c| c.current_owner.as_ref().is_none_or(|k| k.provider_id.is_muse()))
+  }
+
   pub fn effective_muse_session_mode(&self, member: &AccountKey) -> &'static str {
     let member_override = self
       .member_roles
@@ -2022,7 +2029,7 @@ fn parse_key_or_legacy_muse(val: &Value) -> Option<AccountKey> {
     .or_else(|| obj.get("id"))
     .and_then(|v| v.as_str())?;
   let provider_id = match obj.get("providerId").or_else(|| obj.get("provider_id")) {
-    Some(v) => ProviderId::parse(v.as_str()?)?,
+    Some(v) => ProviderId::parse_stored(v.as_str()?)?,
     None => ProviderId::muse(),
   };
   let uuid = if provider_id.is_cue() {
@@ -2069,7 +2076,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         continue;
       };
       let raw_id = cp_obj.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-      let Some(pid) = ProviderId::parse(raw_id).filter(|p| p.is_custom()) else {
+      let Some(pid) = ProviderId::parse_stored(raw_id).filter(|p| p.is_custom()) else {
         dirty = true;
         continue;
       };
@@ -2155,7 +2162,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       let provider_id = match item_obj.get("providerId").or_else(|| item_obj.get("provider_id")) {
         Some(v) => {
           let s = v.as_str().ok_or_else(|| "providerId 非法".to_string())?;
-          match ProviderId::parse(s) {
+          match ProviderId::parse_stored(s) {
             Some(pid) => pid,
             None if s.trim().to_ascii_lowercase().starts_with("custom-") => {
               dirty = true;
@@ -2430,13 +2437,6 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.prevent_sleep = prevent_sleep;
-    }
-    if let Some(telemetry_enabled) = settings_obj
-      .get("telemetryEnabled")
-      .or_else(|| settings_obj.get("telemetry_enabled"))
-      .and_then(|v| v.as_bool())
-    {
-      settings.telemetry_enabled = telemetry_enabled;
     }
     if let Some(shortcut) = settings_obj
       .get("globalShortcut")
@@ -3769,7 +3769,7 @@ fn read_legacy(path: &Path) -> Result<AccountsStoreFile, String> {
     if let Ok(store) = AccountsStoreFile::deserialize(&raw) {
       if store.accounts.iter().all(|account| {
         normalize_uuid(&account.uuid).as_ref() == Some(&account.uuid)
-          && ProviderId::parse(account.provider_id.as_str()).as_ref() == Some(&account.provider_id)
+          && ProviderId::parse_stored(account.provider_id.as_str()).as_ref() == Some(&account.provider_id)
       }) {
         validate_legacy_counts(&raw, &store)?;
         return Ok(store);
@@ -3825,8 +3825,18 @@ fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), 
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
   let (mut storage, mut store, mut startup_notice) = AccountStorage::open(path);
-  if crate::self_hosted_sync::migrate_legacy_official_server_urls(&mut store) {
-    let _ = storage.save(&mut store, MessageWrites::Unchanged);
+  // Migrate/verify the full store first; scope all writeback (including crash
+  // recovery) afterwards so other providers' data stays byte-for-byte intact.
+  storage.activate_muse_scope(&mut store);
+  let changed_urls = crate::self_hosted_sync::disconnect_retired_official_sync(&mut store);
+  if changed_urls && startup_notice.is_none() {
+    startup_notice = Some(crate::self_hosted_sync::RETIRED_OFFICIAL_SYNC_NOTICE.to_string());
+  }
+  let recovered = database::recover_interrupted(&mut store);
+  if changed_urls || recovered {
+    if let Err(error) = storage.save(&mut store, if recovered { MessageWrites::All } else { MessageWrites::Unchanged }) {
+      startup_notice = Some(error);
+    }
   }
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
@@ -4526,7 +4536,11 @@ mod tests {
     assert_eq!(mig_msg.remote_id.as_deref(), Some("LIXVTg5yhUo24pyKHNNdei"));
 
     save_store_atomic(&store_path, &migrated).expect("save store");
-    let reloaded = load_or_migrate_store(&store_path).store;
+    let scoped = load_or_migrate_store(&store_path);
+    assert!(scoped.store.group_chats.is_empty(), "the old Cue group is not actionable");
+    drop(scoped);
+    // Its original media + remote ID must still round-trip in the full store.
+    let (_, reloaded, _) = AccountStorage::open(&store_path);
     let msg = &reloaded.group_chats[0].messages[0];
     assert_eq!(msg.media, expected_media);
     assert_eq!(msg.remote_id.as_deref(), Some("LIXVTg5yhUo24pyKHNNdei"));

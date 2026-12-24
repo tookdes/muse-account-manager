@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-software-render-preference"
+description = "Enables the software_render_preference command without any pre-configured scope."
+commands.allow = ["software_render_preference"]
+
+[[permission]]
+identifier = "deny-software-render-preference"
+description = "Denies the software_render_preference command without any pre-configured scope."
+commands.deny = ["software_render_preference"]

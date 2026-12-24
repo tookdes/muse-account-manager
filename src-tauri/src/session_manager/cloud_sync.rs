@@ -1,5 +1,23 @@
 use super::*;
 
+const MIXED_BACKUP: &str = "该云端备份包含其他渠道或外部 Agent，已阻止覆盖。请为 Muse 专版选择独立的备份文件或同步槽位。";
+
+fn backup_has_other_channels(payload: &crate::sync_bundle::SyncBundlePayload) -> bool {
+  payload.accounts.iter().any(|a| !a.provider_id.is_muse())
+    || payload.account_cookies.keys().any(|k| !k.starts_with("muse:"))
+    || !payload.dot_oauth_credentials.is_empty() || !payload.external_agents.is_empty()
+    || !payload.custom_providers.is_empty() || payload.group_chats.iter().any(|g| !g.is_muse_only())
+    || payload.cue_direct_chats.iter().any(|c| !c.provider_id.as_ref().is_some_and(ProviderId::is_muse))
+    || payload.app_config.as_ref().is_some_and(|c| !c.im_channels.is_empty())
+}
+
+fn absent_backup(error: &str) -> bool {
+  matches!(error, "自建同步服务尚无云端快照" | "远端尚无备份文件（404）"
+    | "Cloudflare 槽位尚无备份文件（404）" | "远端尚无备份文件，请先在源设备点击「加密上传到 WebDAV」")
+    || (error.starts_with("GitHub Gist 中尚无文件 ") && error.ends_with("，请先在源设备上传"))
+}
+
+
 impl SessionManager {
   #[allow(dead_code)]
   pub(super) fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {
@@ -461,7 +479,7 @@ impl SessionManager {
   pub(super) async fn apply_sync_bundle(
     self: &Arc<Self>,
     app: &AppHandle,
-    payload: crate::sync_bundle::SyncBundlePayload,
+    mut payload: crate::sync_bundle::SyncBundlePayload,
     include_proxy: bool,
     include_full_config: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
@@ -494,29 +512,15 @@ impl SessionManager {
       }
       let previous = locked.store.clone();
 
-      if !payload.custom_providers.is_empty() {
-        for cp in payload.custom_providers {
-          let Some(pid) = ProviderId::parse(&cp.id).filter(|p| p.is_custom()) else {
-            continue;
-          };
-          let Ok(parsed) = Url::parse(cp.entry_url.trim()) else {
-            continue;
-          };
-          if parsed.scheme() != "https" || cp.name.trim().is_empty() {
-            continue;
-          }
-          if !locked
-            .store
-            .custom_providers
-            .iter()
-            .any(|existing| existing.id == pid.as_str())
-            && locked.store.custom_providers.len() < 30
-          {
-            locked.store.custom_providers.push(cp);
-          }
-        }
-        crate::providers::sync_custom_providers(&locked.store.custom_providers);
-      }
+      // Import only actionable Muse data; leave existing legacy rows untouched.
+      payload.accounts.retain(|a| a.provider_id.is_muse() && !locked.storage.profile_reserved(&a.uuid));
+      payload.cue_direct_chats.retain(|c| c.provider_id.as_ref().is_some_and(|p| p.is_muse()));
+      payload.group_chats.retain(|g| g.is_muse_only() && !locked.storage.group_reserved(&g.id));
+      payload.external_agents.clear();
+      payload.dot_oauth_credentials.clear();
+      payload.account_cookies.retain(|key, _| key.starts_with("muse:"));
+      payload.provider_order.retain(|id| id == "muse");
+      if let Some(cfg) = &mut payload.app_config { cfg.im_channels.clear(); }
 
       for tpl in payload.prompt_templates {
         if tpl.id.trim().is_empty()
@@ -1611,7 +1615,6 @@ impl SessionManager {
 
       if let Err(error) = locked.persist() {
         locked.store = previous;
-        crate::providers::sync_custom_providers(&locked.store.custom_providers);
         return Err(error);
       }
     }
@@ -1866,12 +1869,11 @@ impl SessionManager {
 
     #[cfg(desktop)]
     if restored_app_config {
-      let (bridge_cfg, local_mcp_cfg, im_cfgs, gateway_enabled) = {
+      let (bridge_cfg, local_mcp_cfg, gateway_enabled) = {
         let locked = self.inner.lock().await;
         (
           locked.store.settings.browser_bridge.clone(),
           locked.store.settings.local_mcp.clone(),
-          locked.store.settings.im_channels.clone(),
           locked.store.settings.local_gateway.enabled,
         )
       };
@@ -1883,9 +1885,6 @@ impl SessionManager {
         .local_mcp
         .sync_with_config(app.clone(), Arc::clone(self), local_mcp_cfg)
         .await;
-      self
-        .im_channels
-        .sync_channels(Arc::clone(self), app.clone(), im_cfgs);
       crate::extensions::sync_restored_local_gateway(
         app.clone(),
         Arc::clone(self),
@@ -2316,6 +2315,19 @@ impl SessionManager {
     )
     .await
     .map_err(|_| "后台正在执行云同步，请稍后几秒重试".to_string())?;
+    // A Muse-only write must not silently replace a multi-provider backup
+    // already present at this destination (including self-hosted snapshots).
+    if !(cfg.provider == CloudSyncProvider::GithubGist && cfg.gist_id.trim().is_empty()) {
+      match crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await {
+        Ok(blob) => {
+          let remote = Self::decrypt_sync_bundle_async(blob, passphrase.clone()).await
+            .map_err(|e| format!("无法检查原备份，已停止覆盖：{e}"))?;
+          if backup_has_other_channels(&remote) { return Err(MIXED_BACKUP.into()); }
+        }
+        Err(e) if absent_backup(&e) => {}
+        Err(e) => return Err(format!("无法检查原备份，已停止覆盖：{e}")),
+      }
+    }
     if cfg.provider == CloudSyncProvider::SelfHosted {
       self
         .ensure_self_hosted_media_blobs_uploaded(app, &cfg.url, &cfg.auth_token, &passphrase)
@@ -2338,7 +2350,6 @@ impl SessionManager {
     let size_bytes = encrypted.len();
     let (remote_url, resolved_gist_id) =
       crate::sync_bundle::upload_cloud_sync_bundle(app, &cfg, encrypted).await?;
-    crate::observability::record_feature("sync.push");
     self
       .last_pushed_mutation_version
       .store(ver, Ordering::SeqCst);
@@ -2380,7 +2391,6 @@ impl SessionManager {
     .map_err(|_| "后台正在执行云同步，请稍后几秒重试".to_string())?;
     let encrypted = crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?;
     let payload = Self::decrypt_sync_bundle_async(encrypted, passphrase.clone()).await?;
-    crate::observability::record_feature("sync.pull");
     let exported_at = payload.exported_at_ms;
     let _ = self
       .persist_cloud_sync_config(
@@ -2411,6 +2421,9 @@ impl SessionManager {
     auto_include_proxy: bool,
     auto_include_full_config: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
+    if cfg.provider != CloudSyncProvider::GithubGist {
+      crate::self_hosted_sync::reject_retired_official_server_url(&cfg.url)?;
+    }
     let official_acct = {
       let locked = self.inner.lock().await;
       let acct = &locked.store.cloud_account;
@@ -3132,6 +3145,12 @@ impl SessionManager {
           if !encrypted_remote.trim().is_empty() {
             match Self::decrypt_sync_bundle_async(encrypted_remote, cfg.sync_passphrase.clone()).await {
               Ok(remote_payload) => {
+                if backup_has_other_channels(&remote_payload) {
+                  self.update_webdav_sync_meta(app, None, Some(remote_ts_seen), MIXED_BACKUP.into(), None).await;
+                  let outcome = CloudAutoPushOutcome::RetryableError;
+                  record_outcome(&outcome);
+                  return outcome;
+                }
                 remote_cookies_fallback = remote_payload.account_cookies.clone();
                 if remote_payload.exported_at_ms > remote_ts_seen {
                   remote_ts_seen = remote_payload.exported_at_ms;
@@ -3173,7 +3192,7 @@ impl SessionManager {
           }
         }
         Err(err) => {
-          if !(err.contains("404") || err.contains("尚无") || err.contains("不存在")) {
+          if !absent_backup(&err) {
             self
               .update_webdav_sync_meta(
                 app,
@@ -3779,6 +3798,7 @@ impl SessionManager {
       for event in decoded {
         match event {
           crate::self_hosted_sync::SyncEventPayload::GroupUpsert { mut group } => {
+            if !group.is_muse_only() || locked.storage.group_reserved(&group.id) { continue; }
             if group.id.trim().is_empty() || group.name.trim().is_empty() {
               continue;
             }
@@ -3889,6 +3909,7 @@ impl SessionManager {
             thread_url,
             mut message,
           } => {
+            if !provider_id.is_muse() || locked.storage.profile_reserved(&account_uuid) { continue; }
             let Some(norm_uuid) = normalize_uuid(&account_uuid) else {
               continue;
             };
@@ -4917,7 +4938,6 @@ impl SessionManager {
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
       Self::snapshot_from_locked(&locked)
     };
-    crate::welfare::invalidate_all_welfare_caches().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -4944,7 +4964,7 @@ impl SessionManager {
     Ok(snap)
   }
 
-  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  #[allow(dead_code)]
   pub async fn self_hosted_auth_token_for_server(&self, server_url: &str) -> Option<String> {
     let locked = self.inner.lock().await;
     let acct = &locked.store.cloud_account;
@@ -5054,11 +5074,6 @@ impl SessionManager {
         return Err(err);
       }
     };
-    crate::observability::record_feature(if is_register {
-      "account.register"
-    } else {
-      "account.login"
-    });
 
     let (rt_cfg, should_pull) = {
       let mut locked = self.inner.lock().await;
@@ -5132,7 +5147,6 @@ impl SessionManager {
       }
       (synced_cfg, pull)
     };
-    self.trigger_telemetry_flush();
 
     if should_pull {
       self.run_cloud_auto_pull(app, false).await;
@@ -5144,7 +5158,6 @@ impl SessionManager {
         .sync_with_config(Arc::clone(self), app.clone(), cfg);
     }
 
-    crate::welfare::invalidate_all_welfare_caches().await;
     let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
@@ -5270,69 +5283,14 @@ impl SessionManager {
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
       Self::snapshot_from_locked(&locked)
     };
-    crate::welfare::invalidate_all_welfare_caches().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
-  }
-
-  async fn resolve_optional_welfare_server_and_token(&self) -> (Option<String>, Option<String>) {
-    let locked = self.inner.lock().await;
-    let acct = &locked.store.cloud_account;
-    if acct.is_logged_in() {
-      return (
-        Some(acct.server_url.clone()),
-        Some(acct.access_token.clone()),
-      );
-    }
-    let w = &locked.store.settings.webdav;
-    if w.provider == CloudSyncProvider::SelfHosted && !w.url.trim().is_empty() {
-      let tok = (!w.auth_token.trim().is_empty()).then(|| w.auth_token.clone());
-      return (Some(w.url.clone()), tok);
-    }
-    (None, None)
-  }
-
-  pub async fn get_sponsors(&self, force: bool) -> crate::welfare::SponsorsPayload {
-    let (fallback_url, token) = self.resolve_optional_welfare_server_and_token().await;
-    crate::welfare::fetch_sponsors(fallback_url.as_deref(), token.as_deref(), force).await
-  }
-
-  pub async fn get_announcements(&self, force: bool) -> crate::welfare::AnnouncementsPayload {
-    let (fallback_url, _) = self.resolve_optional_welfare_server_and_token().await;
-    crate::welfare::fetch_announcements(fallback_url.as_deref(), env!("CARGO_PKG_VERSION"), force)
-      .await
-  }
-
-  pub async fn get_current_lottery(&self, force: bool) -> crate::welfare::LotteryCurrentPayload {
-    let (fallback_url, token) = self.resolve_optional_welfare_server_and_token().await;
-    crate::welfare::fetch_current_lottery(fallback_url.as_deref(), token.as_deref(), force).await
-  }
-
-  pub async fn get_my_wins(&self) -> crate::welfare::MyWinsPayload {
-    let (fallback_url, token) = self.resolve_optional_welfare_server_and_token().await;
-    crate::welfare::fetch_my_wins(fallback_url.as_deref(), token.as_deref()).await
-  }
-
-  pub async fn claim_lottery_win(
-    &self,
-    win_id: String,
-  ) -> Result<crate::welfare::LotteryWinItem, String> {
-    let (url, token, _) = self.resolve_logged_account_credentials().await?;
-    crate::welfare::claim_lottery_win(&url, &token, &win_id).await
-  }
-
-  pub async fn join_lottery(
-    &self,
-    round_id: Option<String>,
-  ) -> Result<crate::welfare::LotteryJoinResult, String> {
-    let (url, token, _) = self.resolve_logged_account_credentials().await?;
-    crate::welfare::join_lottery(&url, &token, round_id).await
   }
 
   pub async fn get_server_turnstile_config(
     &self,
     server_url: Option<String>,
-  ) -> Result<crate::welfare::TurnstilePublicConfig, String> {
+  ) -> Result<crate::sync_auth::TurnstilePublicConfig, String> {
     let explicit = server_url
       .as_deref()
       .map(str::trim)
@@ -5356,7 +5314,7 @@ impl SessionManager {
         })
         .ok_or_else(|| "未配置服务器地址".to_string())?
     };
-    crate::welfare::fetch_server_turnstile_config(&url).await
+    crate::sync_auth::fetch_server_turnstile_config(&url).await
   }
 
   pub async fn send_account_email_code(
@@ -5365,11 +5323,11 @@ impl SessionManager {
     turnstile_token: Option<String>,
   ) -> Result<String, String> {
     let (url, token, _) = self.resolve_logged_account_credentials().await?;
-    crate::welfare::send_account_email_code(&url, &token, &email, turnstile_token.as_deref()).await
+    crate::sync_auth::send_account_email_code(&url, &token, &email, turnstile_token.as_deref()).await
   }
 
   pub async fn bind_account_email(&self, email: String, code: String) -> Result<String, String> {
     let (url, token, _) = self.resolve_logged_account_credentials().await?;
-    crate::welfare::bind_account_email(&url, &token, &email, &code).await
+    crate::sync_auth::bind_account_email(&url, &token, &email, &code).await
   }
 }

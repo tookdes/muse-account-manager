@@ -140,7 +140,6 @@ impl SessionManager {
         locked.store.notes.truncate(500);
       }
       locked.persist_metadata()?;
-      crate::observability::record_feature("note.save");
       self.mark_store_dirty();
       let saved_note = locked
         .store
@@ -2702,154 +2701,6 @@ impl SessionManager {
     Ok(snap)
   }
 
-  pub async fn add_custom_provider(
-    &self,
-    app: &AppHandle,
-    raw_name: &str,
-    raw_short_name: Option<&str>,
-    raw_entry_url: &str,
-    raw_allowed_hosts: Vec<String>,
-  ) -> Result<ManagerSnapshot, String> {
-    let name = raw_name.trim().chars().take(40).collect::<String>();
-    if name.is_empty() {
-      return Err("站点名称不能为空".to_string());
-    }
-    let parsed_url = Url::parse(raw_entry_url.trim())
-      .map_err(|_| "请输入合法的 HTTPS 站点地址（例如 https://chatgpt.com/）".to_string())?;
-    if parsed_url.scheme() != "https"
-      || parsed_url.host_str().is_none_or(|h| h.trim().is_empty())
-    {
-      return Err("自定义站点仅支持 HTTPS 协议与有效域名".to_string());
-    }
-    let short_name = raw_short_name
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .map(|s| s.chars().take(16).collect::<String>())
-      .unwrap_or_else(|| name.chars().take(12).collect());
-    let mut allowed_hosts = Vec::new();
-    for raw in raw_allowed_hosts {
-      let clean = raw
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches('.')
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-      if !clean.is_empty() && !allowed_hosts.contains(&clean) {
-        allowed_hosts.push(clean);
-      }
-    }
-    let snap = {
-      let mut locked = self.inner.lock().await;
-      if locked.store.custom_providers.len() >= 30 {
-        return Err("最多支持添加 30 个自定义站点".to_string());
-      }
-      let id = format!(
-        "custom-{}",
-        &Uuid::new_v4().simple().to_string()[..8]
-      );
-      locked.store.custom_providers.push(CustomProviderRecord {
-        id: id.clone(),
-        name: name.clone(),
-        short_name,
-        entry_url: parsed_url.to_string(),
-        allowed_hosts,
-        created_at_ms: now_ms(),
-      });
-      crate::providers::sync_custom_providers(&locked.store.custom_providers);
-      locked.persist_metadata()?;
-      self.mark_store_dirty();
-      if let Some(pid) = ProviderId::parse(&id) {
-        locked.selected_provider_id = pid;
-      }
-      locked.notice = Some(format!("已添加自定义隔离站点「{name}」"));
-      Self::snapshot_from_locked(&locked)
-    };
-    self.emit_snapshot(app, &snap);
-    Ok(snap)
-  }
-
-  pub async fn delete_custom_provider(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    raw_provider_id: &str,
-  ) -> Result<ManagerSnapshot, String> {
-    let provider_id =
-      ProviderId::parse(raw_provider_id).filter(|p| p.is_custom()).ok_or_else(|| "无效的自定义站点标识".to_string())?;
-    #[cfg(desktop)]
-    let mut closed_keys = Vec::new();
-    let snap = {
-      let mut locked = self.inner.lock().await;
-      let Some(pos) = locked
-        .store
-        .custom_providers
-        .iter()
-        .position(|p| p.id == provider_id.as_str())
-      else {
-        return Err("未找到目标自定义站点".to_string());
-      };
-      let removed = locked.store.custom_providers.remove(pos);
-      let mut dropped_keys = Vec::new();
-      locked.store.accounts.retain(|a| {
-        if a.provider_id == provider_id {
-          dropped_keys.push(AccountKey {
-            provider_id: a.provider_id.clone(),
-            uuid: a.uuid.clone(),
-          });
-          false
-        } else {
-          true
-        }
-      });
-      for k in &dropped_keys {
-        if !locked.store.pending_cleanup.contains(k) {
-          locked.store.pending_cleanup.push(k.clone());
-        }
-        if locked.store.last_committed.as_ref() == Some(k) {
-          locked.store.last_committed = None;
-        }
-        locked.account_page_errors.remove(k);
-        locked.cookie_identity_hints.remove(k);
-        #[cfg(desktop)]
-        if let Some(entry) = locked.warm_pool.remove(k) {
-          closed_keys.push((k.clone(), entry));
-        }
-      }
-      for group in &mut locked.store.group_chats {
-        group.members.retain(|m| m.provider_id != provider_id);
-        group.member_roles.retain(|mr| mr.member.provider_id != provider_id);
-        group.thread_bindings.retain(|tb| tb.member.provider_id != provider_id);
-      }
-      locked.last_active_per_provider.remove(&provider_id);
-      if locked
-        .active_slot
-        .as_ref()
-        .is_some_and(|s| s.account_key.provider_id == provider_id)
-      {
-        locked.active_slot = None;
-      }
-      if locked.selected_provider_id == provider_id {
-        locked.selected_provider_id = ProviderId::muse();
-      }
-      crate::providers::sync_custom_providers(&locked.store.custom_providers);
-      locked.persist_metadata()?;
-      self.mark_store_dirty();
-      #[cfg(desktop)]
-      Self::apply_desktop_layout_locked(app, &locked);
-      locked.notice = Some(format!("已删除自定义站点「{}」", removed.name));
-      Self::snapshot_from_locked(&locked)
-    };
-    #[cfg(desktop)]
-    for (_, entry) in closed_keys {
-      Self::close_warm_entry(app, entry);
-    }
-    self.retry_pending_cleanups(app).await;
-    self.emit_snapshot(app, &snap);
-    Ok(snap)
-  }
-
   pub async fn export_chat_markdown(
     &self,
     app: &AppHandle,
@@ -3449,7 +3300,6 @@ impl SessionManager {
     app: &AppHandle,
     minimize_to_tray: bool,
     prevent_sleep: Option<bool>,
-    telemetry_enabled: Option<bool>,
     raw_shortcut: &str,
     auto_approve: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
@@ -3549,7 +3399,6 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
       let next_prevent_sleep = prevent_sleep.unwrap_or(previous.prevent_sleep);
-      let next_telemetry_enabled = telemetry_enabled.unwrap_or(previous.telemetry_enabled);
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
       let next_max_warm = max_warm_desktop_views
         .map(normalize_max_warm_desktop_views)
@@ -3639,7 +3488,6 @@ impl SessionManager {
       }
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.prevent_sleep = next_prevent_sleep;
-      locked.store.settings.telemetry_enabled = next_telemetry_enabled;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
@@ -3701,7 +3549,6 @@ impl SessionManager {
       self.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
       #[cfg(desktop)]
       crate::platform::set_prevent_sleep(next_prevent_sleep);
-      crate::observability::set_telemetry_enabled(next_telemetry_enabled);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
       self.ui_zoom_percent.store(next_ui_zoom, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;

@@ -12,7 +12,7 @@
   "app": {
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' hotdist: http://hotdist.localhost https://hotdist.localhost; style-src 'self' 'unsafe-inline' hotdist: http://hotdist.localhost https://hotdist.localhost; img-src 'self' data: blob: hotdist: http://hotdist.localhost https://hotdist.localhost; media-src 'self' data: blob: hotdist: http://hotdist.localhost https://hotdist.localhost; font-src 'self' data: hotdist: http://hotdist.localhost https://hotdist.localhost; frame-src 'self' data: blob: musespace: http://musespace.localhost https:; object-src 'self' data: blob:; worker-src 'self' blob: hotdist: http://hotdist.localhost https://hotdist.localhost; connect-src ipc: http://ipc.localhost https://ipc.localhost http://tauri.localhost https://tauri.localhost hotdist: http://hotdist.localhost https://hotdist.localhost"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; frame-src 'self' data: blob: musespace: http://musespace.localhost https:; object-src 'self' data: blob:; worker-src 'self' blob:; connect-src ipc: http://ipc.localhost https://ipc.localhost http://tauri.localhost https://tauri.localhost"
     }
   },
   "bundle": {

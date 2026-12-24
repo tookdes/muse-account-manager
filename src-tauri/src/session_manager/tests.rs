@@ -34,6 +34,35 @@
   }
 
   #[tokio::test]
+  async fn protocol_probe_preserves_pending_windows_import_until_web_login() {
+    let temp = std::env::temp_dir().join(format!("maam-probe-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let mgr = SessionManager::new(temp.clone());
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let profile = temp.join("profiles").join(&key.uuid);
+    let cache_key = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+    let specs = vec![platform::ImportedCookieSpec {
+      name: "fixture".into(), value: "synthetic".into(), domain: "example.invalid".into(),
+      path: "/".into(), secure: true, http_only: true, same_site: None, max_age_secs: None,
+    }];
+    SessionManager::save_deferred_windows_cookies(&profile, &specs, &[]).unwrap();
+    mgr.windows_protocol_cookie_cache.lock().unwrap().insert(key.clone(), ("fixture=synthetic".into(), now_ms()));
+    mgr.sync_cookie_cache.lock().unwrap().insert(cache_key.clone(), specs);
+
+    mgr.invalidate_cached_credentials_on_web_login(&key, 0).await;
+    assert!(SessionManager::load_deferred_windows_cookies(&profile).is_some());
+    assert!(mgr.windows_protocol_cookie_cache.lock().unwrap().contains_key(&key));
+    assert!(mgr.sync_cookie_cache.lock().unwrap().contains_key(&cache_key));
+
+    mgr.invalidate_cached_credentials_on_web_login(&key, 1).await;
+    assert!(SessionManager::load_deferred_windows_cookies(&profile).is_none());
+    assert!(!mgr.windows_protocol_cookie_cache.lock().unwrap().contains_key(&key));
+    assert!(!mgr.sync_cookie_cache.lock().unwrap().contains_key(&cache_key));
+    drop(mgr);
+    std::fs::remove_dir_all(temp).unwrap();
+  }
+
+  #[tokio::test]
   async fn reorder_accounts_updates_only_target_provider_and_validates() {
     let temp_dir = std::env::temp_dir().join(format!("maam-reorder-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
@@ -74,11 +103,11 @@
       .await
       .unwrap();
     let aliases: Vec<&str> = snap.accounts.iter().map(|a| a.alias.as_str()).collect();
-    assert_eq!(aliases, vec!["m3", "h1", "m1", "m2", "h2"]);
+    assert_eq!(aliases, vec!["m3", "m1", "m2"]);
 
     let reloaded = SessionManager::new(temp_dir.clone()).get_snapshot().await;
     let reloaded_aliases: Vec<&str> = reloaded.accounts.iter().map(|a| a.alias.as_str()).collect();
-    assert_eq!(reloaded_aliases, vec!["m3", "h1", "m1", "m2", "h2"]);
+    assert_eq!(reloaded_aliases, vec!["m3", "m1", "m2"]);
 
     assert!(mgr
       .reorder_accounts("muse", vec![m1.to_string(), m2.to_string()])
@@ -325,7 +354,7 @@
 
     let mut a1 = make_test_account(ProviderId::muse(), u1, "架构师-小明");
     a1.auth_state = AuthState::Authenticated;
-    let mut a2 = make_test_account(ProviderId::hark(), u2, "代码审查-小红");
+    let mut a2 = make_test_account(ProviderId::muse(), u2, "代码审查-小红");
     a2.auth_state = AuthState::Authenticated;
 
     let k1 = AccountKey {
@@ -333,7 +362,7 @@
       uuid: u1.to_string(),
     };
     let k2 = AccountKey {
-      provider_id: ProviderId::hark(),
+      provider_id: ProviderId::muse(),
       uuid: u2.to_string(),
     };
     let k_removed = AccountKey {
@@ -620,78 +649,38 @@
 
   #[cfg(desktop)]
   #[tokio::test]
-  async fn hybrid_external_agents_a2a_anti_loop_and_thread_bindings() {
+  async fn muse_accounts_a2a_anti_loop_and_thread_bindings() {
     let temp_dir = std::env::temp_dir().join(format!("maam-hybrid-group-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
     let mgr = SessionManager::new(temp_dir.clone());
 
-    let api_snap = mgr
-      .upsert_external_agent(
-        None,
-        ExternalAgentKind::OpenaiApi,
-        "DeepSeek-API".to_string(),
-        "https://api.deepseek.com/v1".to_string(),
-        "sk-demo".to_string(),
-        "deepseek-chat".to_string(),
-        String::new(),
-        vec![],
-        None,
-        Some("deepseek".to_string()),
-        Some(false),
-        Some(false),
-        None,
-      )
-      .await
-      .expect("create api agent");
-    assert_eq!(api_snap.external_agents.len(), 1);
-    let api_key = api_snap.external_agents[0].account_key();
-
-    let cli_snap = mgr
-      .upsert_external_agent(
-        None,
-        ExternalAgentKind::LocalCli,
-        "ClaudeCLI".to_string(),
-        String::new(),
-        String::new(),
-        String::new(),
-        "claude".to_string(),
-        vec!["-p".to_string()],
-        None,
-        None,
-        None,
-        None,
-        None,
-      )
-      .await
-      .expect("create cli agent");
-    assert_eq!(cli_snap.external_agents.len(), 2);
-    let cli_key = cli_snap.external_agents[1].account_key();
-
+    let first = AccountKey { provider_id:ProviderId::muse(), uuid:Uuid::new_v4().to_string() };
+    let second = AccountKey { provider_id:ProviderId::muse(), uuid:Uuid::new_v4().to_string() };
     let k3 = AccountKey {
       provider_id: ProviderId::muse(),
       uuid: "00000000-0000-4000-8000-000000000333".to_string(),
     };
     let members = vec![
-      (api_key.clone(), "DeepSeek-API".to_string()),
-      (cli_key.clone(), "ClaudeCLI".to_string()),
+      (first.clone(), "Muse-A".to_string()),
+      (second.clone(), "Muse-B".to_string()),
       (k3.clone(), "Muse-C".to_string()),
     ];
     let picked = SessionManager::select_a2a_relay_targets(
-      "我先给出初稿，请 @DeepSeek-API 自查无意义，请 @ClaudeCLI 复核，也可问 @Muse-C",
-      &api_key,
+      "我先给出初稿，请 @Muse-A 自查无意义，请 @Muse-B 复核，也可问 @Muse-C",
+      &first,
       &members,
-      &[api_key.clone()],
+      &[first.clone()],
       2,
       false,
       3,
     );
-    assert_eq!(picked, vec![cli_key.clone(), k3.clone()]);
+    assert_eq!(picked, vec![second.clone(), k3.clone()]);
 
     let visited_blocked = SessionManager::select_a2a_relay_targets(
-      "再交回 @DeepSeek-API 或 @ClaudeCLI",
+      "再交回 @Muse-A 或 @Muse-B",
       &k3,
       &members,
-      &[api_key.clone(), cli_key.clone(), k3.clone()],
+      &[first.clone(), second.clone(), k3.clone()],
       2,
       false,
       3,
@@ -699,21 +688,21 @@
     assert!(visited_blocked.is_empty());
 
     let visited_returned = SessionManager::select_a2a_relay_targets(
-      "退回给 @DeepSeek-API 修改",
+      "退回给 @Muse-A 修改",
       &k3,
       &members,
-      &[api_key.clone(), cli_key.clone(), k3.clone()],
+      &[first.clone(), second.clone(), k3.clone()],
       2,
       true,
       2,
     );
-    assert_eq!(visited_returned, vec![api_key.clone()]);
+    assert_eq!(visited_returned, vec![first.clone()]);
 
     let return_capped = SessionManager::select_a2a_relay_targets(
-      "再次退回 @DeepSeek-API",
+      "再次退回 @Muse-A",
       &k3,
       &members,
-      &[api_key.clone(), api_key.clone(), cli_key.clone(), k3.clone()],
+      &[first.clone(), first.clone(), second.clone(), k3.clone()],
       2,
       true,
       2,
@@ -725,10 +714,12 @@
     {
       let mut locked = mgr.inner.lock().await;
       locked.store.accounts.push(acc);
+      locked.store.accounts.push(make_test_account(ProviderId::muse(), &first.uuid, "Muse-A"));
+      locked.store.accounts.push(make_test_account(ProviderId::muse(), &second.uuid, "Muse-B"));
       locked.store.group_chats.push(GroupChatRecord {
         id: "g-hybrid-1".to_string(),
         name: "混合群".to_string(),
-        members: vec![api_key.clone(), cli_key.clone(), k3.clone()],
+        members: vec![first.clone(), second.clone(), k3.clone()],
         created_at_ms: 1,
         messages: vec![],
         shared_context: "背景约束：低功耗".to_string(),
@@ -753,12 +744,12 @@
     }
 
     let (sys, usr, full, _, _) = mgr
-      .build_turn_prompt_for_member("g-hybrid-1", &api_key, 0, "m1", "u1", "开始评审", None, 0)
+      .build_turn_prompt_for_member("g-hybrid-1", &first, 0, "m1", "u1", "开始评审", None, 0)
       .await
       .unwrap();
     assert!(sys.contains("[背景资料]\n背景约束：低功耗"));
     assert!(usr.contains("[接力标记说明]"));
-    assert!(full.contains("ClaudeCLI"));
+    assert!(full.contains("Muse-B"));
 
     let wf_snap = mgr
       .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None, None, None, None)
@@ -772,10 +763,6 @@
       .await
       .unwrap();
     assert!(reset_snap.group_chats[0].thread_bindings.is_empty());
-
-    let del_snap = mgr.delete_external_agent(api_key.uuid).await.unwrap();
-    assert_eq!(del_snap.external_agents.len(), 1);
-    assert!(!del_snap.group_chats[0].members.iter().any(|m| m.provider_id.is_api()));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
@@ -1050,7 +1037,7 @@
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
     // 显式点名 @Muse1 + 同时传 auto_channels=["muse", "hark"]：
-    // Muse 渠道与 @Muse1 互斥被过滤；跨渠道的 Hark 自动按最高剩余额度选中 Hark2
+    // Muse 渠道与 @Muse1 互斥被过滤；退役渠道 Hark 不得收到消息
     let routed = SessionManager::resolve_group_dispatch_targets_locked(
       &mut locked,
       "g-mutex-1",
@@ -1061,11 +1048,9 @@
       10_000,
     )
     .unwrap();
-    assert_eq!(routed.len(), 2);
+    assert_eq!(routed.len(), 1);
     assert_eq!(routed[0].0, m1);
     assert_eq!(routed[0].2, None);
-    assert_eq!(routed[1].0, h2);
-    assert_eq!(routed[1].2, Some(ProviderId::hark()));
 
     // 无正文 @，仅传 target_members=[Muse1] + auto_channels=["muse", "hark"]
     let routed_chip = SessionManager::resolve_group_dispatch_targets_locked(
@@ -1078,11 +1063,9 @@
       11_000,
     )
     .unwrap();
-    assert_eq!(routed_chip.len(), 2);
+    assert_eq!(routed_chip.len(), 1);
     assert_eq!(routed_chip[0].0, m1);
     assert_eq!(routed_chip[0].2, None);
-    assert_eq!(routed_chip[1].0, h2);
-    assert_eq!(routed_chip[1].2, Some(ProviderId::hark()));
 
     drop(locked);
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1626,57 +1609,32 @@
   }
 
   #[tokio::test]
-  async fn cue_multi_roles_in_group_and_commander_default_dispatch() {
+  async fn muse_commander_default_dispatch_and_retired_role_rejection() {
     let temp_dir = std::env::temp_dir().join(format!("maam-cue-cmd-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
     let mgr = SessionManager::new(temp_dir.clone());
 
-    let mut cue_acc = make_test_account(ProviderId::cue(), "00000000-0000-4000-8000-000000000801", "Cue号");
-    cue_acc.auth_state = AuthState::Authenticated;
-    cue_acc.cue_agents = vec![
-      crate::storage::CueAgentProfile {
-        agent_uid: "r_arch".to_string(),
-        session_uid: "s_arch".to_string(),
-        name: "架构师".to_string(),
-        description: None,
-        avatar_url: None,
-        is_manus: false,
-        is_custom: true,
-        role_prompt: Some("负责方案拆解".to_string()),
-      },
-      crate::storage::CueAgentProfile {
-        agent_uid: "r_qa".to_string(),
-        session_uid: "s_qa".to_string(),
-        name: "测试官".to_string(),
-        description: None,
-        avatar_url: None,
-        is_manus: false,
-        is_custom: true,
-        role_prompt: Some("负责测试用例".to_string()),
-      },
-    ];
-    let k_arch = AccountKey {
-      provider_id: ProviderId::cue(),
-      uuid: format_cue_role_uuid(&cue_acc.uuid, "r_arch"),
-    };
-    let k_qa = AccountKey {
-      provider_id: ProviderId::cue(),
-      uuid: format_cue_role_uuid(&cue_acc.uuid, "r_qa"),
-    };
-
+    let k_arch = AccountKey {provider_id:ProviderId::muse(),uuid:Uuid::new_v4().to_string()};
+    let k_qa = AccountKey {provider_id:ProviderId::muse(),uuid:Uuid::new_v4().to_string()};
+    let retired_role = AccountKey {provider_id:ProviderId::cue(),uuid:format_cue_role_uuid(&k_arch.uuid,"r_arch")};
     let mut locked = mgr.inner.lock().await;
-    locked.store.accounts.push(cue_acc);
+    assert!(SessionManager::normalize_group_members(&locked,vec![retired_role],None).is_err());
+    for (key, name) in [(&k_arch, "架构师"),(&k_qa, "测试官")] {
+      let mut account=make_test_account(ProviderId::muse(),&key.uuid,name);
+      account.auth_state=AuthState::Authenticated;
+      locked.store.accounts.push(account);
+    }
     let normalized = SessionManager::normalize_group_members(
       &locked,
       vec![k_arch.clone(), k_qa.clone()],
       None,
     )
-    .expect("two cue roles from same account should normalize");
+    .expect("two Muse members should normalize");
     assert_eq!(normalized.len(), 2);
 
     locked.store.group_chats.push(GroupChatRecord {
       id: "g-cmd-1".to_string(),
-      name: "Cue多角色指挥群".to_string(),
+      name: "Muse 指挥群".to_string(),
       members: vec![k_arch.clone(), k_qa.clone()],
       created_at_ms: 1,
       messages: Vec::new(),
@@ -1698,8 +1656,8 @@
 
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
     assert_eq!(eligible.len(), 2);
-    assert_eq!(eligible[0].1, "架构师·Cue号");
-    assert_eq!(eligible[1].1, "测试官·Cue号");
+    assert_eq!(eligible[0].1, "架构师");
+    assert_eq!(eligible[1].1, "测试官");
 
     let routed = SessionManager::resolve_group_dispatch_targets_locked(
       &mut locked,
@@ -2087,12 +2045,12 @@
       "alice@example.com",
     );
     a_mail.auth_state = AuthState::Authenticated;
-    let mut a_hark = make_test_account(
-      ProviderId::hark(),
+    let mut a_peer = make_test_account(
+      ProviderId::muse(),
       "00000000-0000-4000-8000-000000000703",
-      "Hark1",
+      "Peer1",
     );
-    a_hark.auth_state = AuthState::Authenticated;
+    a_peer.auth_state = AuthState::Authenticated;
 
     let k_muse = AccountKey {
       provider_id: a_muse.provider_id.clone(),
@@ -2102,9 +2060,9 @@
       provider_id: a_mail.provider_id.clone(),
       uuid: a_mail.uuid.clone(),
     };
-    let k_hark = AccountKey {
-      provider_id: a_hark.provider_id.clone(),
-      uuid: a_hark.uuid.clone(),
+    let k_peer = AccountKey {
+      provider_id: a_peer.provider_id.clone(),
+      uuid: a_peer.uuid.clone(),
     };
 
     let long_muse_reply = format!("{}结尾关键结论-M701", "方案细节".repeat(160));
@@ -2114,7 +2072,7 @@
     let group = GroupChatRecord {
       id: group_id.clone(),
       name: "并行互看测试群".to_string(),
-      members: vec![k_muse.clone(), k_mail.clone(), k_hark.clone()],
+      members: vec![k_muse.clone(), k_mail.clone(), k_peer.clone()],
       created_at_ms: 100,
       shared_context: String::new(),
       shared_skills: Vec::new(),
@@ -2196,10 +2154,10 @@
           role: "user".to_string(),
           sender: None,
           sender_name: "我".to_string(),
-          content: "@Hark1 请看下".to_string(),
+          content: "@Peer1 请看下".to_string(),
           created_at_ms: 103,
           status: GroupReplyStatus::Done,
-          targets: vec![k_hark.clone()],
+          targets: vec![k_peer.clone()],
           error: None,
           stage_label: None,
           hop_depth: 0,
@@ -2212,10 +2170,10 @@
           task: None,
         },
         GroupChatMessage {
-          id: "a2-hark".to_string(),
+          id: "a2-peer".to_string(),
           role: "assistant".to_string(),
-          sender: Some(k_hark.clone()),
-          sender_name: "Hark1".to_string(),
+          sender: Some(k_peer.clone()),
+          sender_name: "Peer1".to_string(),
           content: String::new(),
           created_at_ms: 104,
           status: GroupReplyStatus::Queued,
@@ -2236,7 +2194,7 @@
 
     let initial = AccountsStoreFile {
       version: crate::storage::STORE_VERSION,
-      accounts: vec![a_muse, a_mail, a_hark],
+      accounts: vec![a_muse, a_mail, a_peer],
       last_committed: None,
       pending_cleanup: Vec::new(),
       group_chats: vec![group],
@@ -2254,10 +2212,10 @@
     let mgr = SessionManager::new(temp_dir.clone());
 
     let (_, _, p_delta, fp_delta, delivered_ids) = mgr
-      .build_turn_prompt_for_member(&group_id, &k_hark, 1, "a2-hark", "u2-ask", "@Hark1 请看下", None, 0)
+      .build_turn_prompt_for_member(&group_id, &k_peer, 1, "a2-peer", "u2-ask", "@Peer1 请看下", None, 0)
       .await
       .unwrap();
-    assert!(p_delta.contains("群内其他成员最近回复："));
+    assert!(p_delta.contains("[其他成员增量回复]"));
     assert!(p_delta.contains("- Muse1: "));
     assert!(p_delta.contains("- alice: 邮箱成员建议补充超时重试"));
     assert!(!p_delta.contains("@example.com"));
@@ -2265,17 +2223,17 @@
     let (_, _, p_mention, _, _) = mgr
       .build_turn_prompt_for_member(
         &group_id,
-        &k_hark,
+        &k_peer,
         1,
-        "a2-hark",
+        "a2-peer",
         "u2-ask",
-        "@Hark1 Muse1 说的合理吗",
+        "@Peer1 Muse1 说的合理吗",
         None,
         0,
       )
       .await
       .unwrap();
-    assert!(p_mention.contains("Muse1 刚才的回复："));
+    assert!(p_mention.contains("[提及成员「Muse1」的最近回复]"));
     assert!(p_mention.contains("结尾关键结论-M701"));
     assert!(!p_mention.contains("- Muse1: "));
     assert!(p_mention.contains("- alice: 邮箱成员建议补充超时重试"));
@@ -2284,13 +2242,13 @@
       let mut locked = mgr.inner.lock().await;
       locked
         .group_context_synced
-        .insert((group_id.clone(), k_hark.clone()), (1, fp_delta));
+        .insert((group_id.clone(), k_peer.clone()), (1, fp_delta));
       locked
         .group_member_context_ids
-        .insert((group_id.clone(), k_hark.clone()), delivered_ids.into_iter().collect());
+        .insert((group_id.clone(), k_peer.clone()), delivered_ids.into_iter().collect());
     }
     let (_, _, p_seen, _, _) = mgr
-      .build_turn_prompt_for_member(&group_id, &k_hark, 1, "a2-hark", "u2-ask", "@Hark1 继续", None, 0)
+      .build_turn_prompt_for_member(&group_id, &k_peer, 1, "a2-peer", "u2-ask", "@Peer1 继续", None, 0)
       .await
       .unwrap();
     assert_eq!(p_seen, "继续");
@@ -2304,7 +2262,7 @@
       locked.group_member_context_ids.clear();
     }
     let (_, _, p_closed, _, _) = mgr
-      .build_turn_prompt_for_member(&group_id, &k_hark, 1, "a2-hark", "u2-ask", "@Hark1 Muse1 说的合理吗", None, 0)
+      .build_turn_prompt_for_member(&group_id, &k_peer, 1, "a2-peer", "u2-ask", "@Peer1 Muse1 说的合理吗", None, 0)
       .await
       .unwrap();
     assert_eq!(p_closed, "Muse1 说的合理吗");
@@ -2319,10 +2277,10 @@
         .reply_to_id = Some("m1-muse".to_string());
     }
     let (_, _, p_quote, _, _) = mgr
-      .build_turn_prompt_for_member(&group_id, &k_hark, 1, "a2-hark", "u2-ask", "@Hark1 评价一下", None, 0)
+      .build_turn_prompt_for_member(&group_id, &k_peer, 1, "a2-peer", "u2-ask", "@Peer1 评价一下", None, 0)
       .await
       .unwrap();
-    assert!(p_quote.contains("引用内容（Muse1）："));
+    assert!(p_quote.contains("[引用消息（Muse1）]"));
     assert!(p_quote.contains("结尾关键结论-M701"));
     assert!(!p_quote.contains("alice"));
 
@@ -2341,7 +2299,7 @@
       .await
       .unwrap();
     assert!(p_first_round.contains("[多方讨论背景] 讨论主题：并行互看测试群"));
-    assert!(p_first_round.contains("同组其他参与方：alice、Hark1"));
+    assert!(p_first_round.contains("同组其他参与方：alice、Peer1"));
     assert!(!p_first_round.contains("@example.com"));
     assert!(p_first_round.contains("问题：\n首轮提问正文"));
 
@@ -2691,29 +2649,23 @@
       .expect("batch set group");
     assert_eq!(snap.accounts[0].group_name.as_deref(), Some("工作组"));
     assert_eq!(snap.accounts[1].group_name, None);
-    assert_eq!(snap.accounts[2].group_name.as_deref(), Some("工作组"));
+    assert_eq!(snap.accounts.len(),2);
 
     let snap = mgr
       .rename_account_group("工作组", Some("主力组"), Some("muse"))
       .await
       .expect("provider scoped rename");
     assert_eq!(snap.accounts[0].group_name.as_deref(), Some("主力组"));
-    assert_eq!(snap.accounts[2].group_name.as_deref(), Some("工作组"));
+    assert_eq!(snap.accounts.len(),2);
 
     let snap = mgr
       .rename_account_group("主力组", None, None)
       .await
       .expect("dissolve group");
-    assert_eq!(snap.accounts.len(), 3);
+    assert_eq!(snap.accounts.len(), 2);
     assert_eq!(snap.accounts[0].group_name, None);
 
-    let snap = mgr
-      .batch_set_account_group(&[keys[1].clone()], Some("   "))
-      .await
-      .expect("clear group");
-    assert_eq!(snap.accounts[2].group_name, None);
-    assert_eq!(snap.accounts.len(), 3);
-
+    assert!(mgr.batch_set_account_group(&[keys[1].clone()],Some("legacy")).await.is_err());
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 

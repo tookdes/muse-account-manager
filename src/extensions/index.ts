@@ -95,26 +95,8 @@ export interface DesktopExtension {
   ): boolean | Promise<boolean>;
 }
 
-interface LocalExtensionModule {
-  default?: DesktopExtension | DesktopExtension[];
-  extensions?: DesktopExtension[];
-}
-
-const localModules = import.meta.glob<LocalExtensionModule>("./local/index.ts", {
-  eager: true,
-});
-
+// Only the features shipped in this repository are loaded.
 const loadedExtensions: DesktopExtension[] = [];
-for (const mod of Object.values(localModules)) {
-  if (Array.isArray(mod.extensions)) {
-    loadedExtensions.push(...mod.extensions);
-  }
-  if (Array.isArray(mod.default)) {
-    loadedExtensions.push(...mod.default);
-  } else if (mod.default) {
-    loadedExtensions.push(mod.default);
-  }
-}
 
 export function getDesktopExtensions(): readonly DesktopExtension[] {
   return loadedExtensions;

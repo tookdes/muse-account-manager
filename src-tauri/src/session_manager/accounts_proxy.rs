@@ -102,7 +102,6 @@ impl SessionManager {
         true,
       )
       .await?;
-    crate::observability::record_feature("account.create");
     Ok(snap_opt.unwrap_or(self.get_snapshot().await))
   }
 
@@ -287,7 +286,7 @@ impl SessionManager {
         let candidate = Uuid::new_v4().hyphenated().to_string();
         let used_in_accounts = locked.store.accounts.iter().any(|a| a.uuid == candidate);
         let used_in_cleanup = locked.store.pending_cleanup.iter().any(|k| k.uuid == candidate);
-        if !used_in_accounts && !used_in_cleanup {
+        if !used_in_accounts && !used_in_cleanup && !locked.storage.profile_reserved(&candidate) {
           break candidate;
         }
       };
@@ -1551,7 +1550,6 @@ impl SessionManager {
     bypass_tun: bool,
     enable_ipv6: Option<bool>,
   ) -> Result<Vec<ProxyPoolNodeTestResult>, String> {
-    crate::observability::record_feature("proxy_pool.test");
     let has_nonempty_manual = raw_proxies
       .iter()
       .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
@@ -2693,7 +2691,6 @@ impl SessionManager {
         &cookie_hosts,
       )
       .await?;
-    crate::observability::record_feature("account.import_cookie");
     let key_names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).take(20).collect();
     crate::observability::log_account_audit(
       provider_id.as_str(),

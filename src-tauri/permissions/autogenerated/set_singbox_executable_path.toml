@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-singbox-executable-path"
+description = "Enables the set_singbox_executable_path command without any pre-configured scope."
+commands.allow = ["set_singbox_executable_path"]
+
+[[permission]]
+identifier = "deny-set-singbox-executable-path"
+description = "Denies the set_singbox_executable_path command without any pre-configured scope."
+commands.deny = ["set_singbox_executable_path"]

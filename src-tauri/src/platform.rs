@@ -4344,7 +4344,7 @@ pub fn parse_imported_cookies(
 }
 
 #[cfg(desktop)]
-#[cfg_attr(not(has_local_extensions), allow(dead_code))]
+#[allow(dead_code)]
 pub fn parse_imported_cookies_unrestricted(
   raw: &str,
   default_host: &str,
@@ -5779,7 +5779,7 @@ pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool 
 #[cfg(windows)]
 pub fn windows_manager_webview_args(software_render: bool) -> String {
   if software_render {
-    "--disable-gpu --disable-gpu-compositing --disable-gpu-sandbox --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
+    "--disable-gpu --disable-gpu-compositing --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
   } else {
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
   }

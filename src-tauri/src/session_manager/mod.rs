@@ -90,8 +90,6 @@ mod auth_providers;
 mod bridges_im;
 mod cloud_sync;
 mod direct_chat;
-#[cfg(has_local_extensions)]
-pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
 mod group_execution;
 mod media_cache;
@@ -110,7 +108,7 @@ pub struct AccountPageError {
 }
 
 #[cfg(desktop)]
-#[cfg_attr(not(has_local_extensions), allow(dead_code))]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopWebviewRectSpec {
@@ -544,10 +542,10 @@ pub(crate) struct InnerState {
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_css_zoom_y: f64,
   #[cfg(desktop)]
-  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  #[allow(dead_code)]
   desktop_extra_webviews: Vec<(AccountKey, f64, f64, f64, f64, Option<f64>)>,
   #[cfg(desktop)]
-  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  #[allow(dead_code)]
   desktop_extra_blocked: bool,
   #[cfg(desktop)]
   desktop_layout_cache: std::sync::Mutex<HashMap<String, Option<(i32, i32, u32, u32)>>>,
@@ -1173,7 +1171,7 @@ pub struct SessionManager {
   #[cfg(desktop)]
   local_mcp: Arc<crate::mcp_bridge::LocalMcpServerRuntime>,
   #[cfg(desktop)]
-  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  #[allow(dead_code)]
   pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
@@ -1212,7 +1210,6 @@ impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
     crate::observability::init(app_data_dir.clone());
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
-    crate::observability::set_telemetry_enabled(loaded.store.settings.telemetry_enabled);
     crate::observability::log_event(
       "INFO",
       "app",
@@ -1223,49 +1220,11 @@ impl SessionManager {
         std::env::consts::ARCH
       ),
     );
-    crate::observability::record_feature("app.launch");
     let mut startup_store_dirty = false;
     let prev_device_id = loaded.store.settings.webdav.sync_device_id.clone();
     let _local_device_id = loaded.store.settings.webdav.ensure_device_id();
     if loaded.store.settings.webdav.sync_device_id != prev_device_id {
       startup_store_dirty = true;
-    }
-    #[cfg(desktop)]
-    {
-      let local_device_name = crate::self_hosted_sync::default_device_name();
-      for ext in &mut loaded.store.external_agents {
-        if ext.requires_host_binding() && ext.host_device_id.is_none() {
-          ext.host_device_id = Some(_local_device_id.clone());
-          ext.host_device_name = Some(local_device_name.clone());
-          startup_store_dirty = true;
-        }
-      }
-    }
-    crate::providers::sync_custom_providers(&loaded.store.custom_providers);
-    for acc in &mut loaded.store.accounts {
-      if acc.provider_id.is_dot() && !acc.lightweight_chat {
-        acc.lightweight_chat = true;
-        startup_store_dirty = true;
-      }
-      if acc.provider_id.is_custom() {
-        let needs_fix = acc.auth_state != AuthState::Authenticated
-          || acc.cookie_expires_at_ms.is_some()
-          || acc.cookie_session_only
-          || (acc.auto_alias && acc.alias == "待登录账号");
-        if needs_fix {
-          acc.auth_state = AuthState::Authenticated;
-          acc.cookie_expires_at_ms = None;
-          acc.cookie_session_only = false;
-          if acc.auto_alias && acc.alias == "待登录账号" {
-            acc.alias = resolve_provider(&acc.provider_id)
-              .map(|s| s.info.short_name)
-              .filter(|s| !s.trim().is_empty())
-              .unwrap_or_else(|| "自定义账号".to_string());
-            acc.auto_alias = false;
-          }
-          startup_store_dirty = true;
-        }
-      }
     }
     if startup_store_dirty && loaded.storage.error().is_none() {
       if let Err(error) = loaded.storage.save(&mut loaded.store, MessageWrites::Unchanged) {
@@ -2205,14 +2164,13 @@ impl SessionManager {
 
   pub fn set_ui_language(&self, english: bool) {
     self.ui_english.store(english, Ordering::Relaxed);
-    crate::welfare::set_ui_language(english);
   }
 
   fn notification_text<'a>(&self, chinese: &'a str, english: &'a str) -> &'a str {
     if self.ui_english.load(Ordering::Relaxed) { english } else { chinese }
   }
 
-  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  #[allow(dead_code)]
   pub(crate) fn format_notification_preview(content: &str, has_media: bool, english: bool) -> String {
     let collapsed = content.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim();
@@ -3146,7 +3104,13 @@ impl SessionManager {
   }
 
   pub async fn load_chat_history(&self, owner: String, before: usize) -> Result<Vec<GroupChatMessage>, String> {
-    let directory = self.app_data_dir().await;
+    let directory = {
+      let locked = self.inner.lock().await;
+      if !locked.storage.history_starts().contains_key(&owner) {
+        return Err("会话没有可读取的历史消息".to_string());
+      }
+      locked.app_data_dir.clone()
+    };
     tokio::task::spawn_blocking(move || AccountStorage::history(&directory, &owner, before))
       .await.map_err(|error| format!("读取历史消息失败：{error}"))?
   }
@@ -3178,14 +3142,6 @@ impl SessionManager {
         let mut locked = self.inner.lock().await;
         locked.notice = Some(err);
       }
-      #[cfg(any(target_os = "macos", windows))]
-      {
-        let mgr_cue = Arc::clone(self);
-        let app_cue = app.clone();
-        tauri::async_runtime::spawn(async move {
-          let _ = mgr_cue.ensure_cue_listener(&app_cue).await;
-        });
-      }
       {
         let bridge_cfg = {
           let locked = self.inner.lock().await;
@@ -3208,17 +3164,6 @@ impl SessionManager {
             .local_mcp
             .sync_with_config(app.clone(), Arc::clone(self), local_mcp_cfg)
             .await;
-        }
-      }
-      {
-        let im_cfgs = {
-          let locked = self.inner.lock().await;
-          locked.store.settings.im_channels.clone()
-        };
-        if im_cfgs.iter().any(|c| c.enabled) {
-          self
-            .im_channels
-            .sync_channels(Arc::clone(self), app.clone(), im_cfgs);
         }
       }
       self.start_webview_reply_notify_watcher(app.clone());
@@ -3317,32 +3262,6 @@ impl SessionManager {
       mgr_periodic
         .run_cloud_auto_pull(&app_periodic, true)
         .await;
-      let lw_keys: Vec<AccountKey> = {
-        let locked = mgr_periodic.inner.lock().await;
-        locked
-          .store
-          .accounts
-          .iter()
-          .filter(|a| {
-            a.auth_state == AuthState::Authenticated
-              && (a.provider_id.is_cue()
-                || ((a.provider_id.is_xiaodou() || a.provider_id.is_dot()) && a.lightweight_chat))
-          })
-          .map(|a| AccountKey {
-            provider_id: a.provider_id.clone(),
-            uuid: a.uuid.clone(),
-          })
-          .collect()
-      };
-      for key in lw_keys {
-        if key.provider_id.is_cue() {
-          let _ = mgr_periodic.refresh_cue_account_status(&app_periodic, &key.uuid).await;
-        } else {
-          let _ = mgr_periodic
-            .refresh_lightweight_account_status(&app_periodic, key, false)
-            .await;
-        }
-      }
       mgr_periodic
         .refresh_web_accounts_quota_via_api(&app_periodic, false)
         .await;
@@ -3363,19 +3282,6 @@ impl SessionManager {
           .await;
       }
     });
-
-    {
-      let mgr_gemini = Arc::clone(self);
-      let app_gemini = app.clone();
-      tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(540));
-        interval.tick().await;
-        loop {
-          interval.tick().await;
-          mgr_gemini.run_gemini_keepalive_tick(&app_gemini).await;
-        }
-      });
-    }
 
     #[cfg(desktop)]
     {
@@ -3410,6 +3316,7 @@ impl SessionManager {
             for (ek, ..) in &locked.desktop_extra_webviews {
               active.insert(ek.uuid.to_ascii_lowercase());
             }
+            active.extend(locked.storage.reserved_profile_ids().cloned());
             (valid, active)
           };
           tokio::task::spawn_blocking(move || {
@@ -3447,6 +3354,7 @@ impl SessionManager {
           for (ek, ..) in &locked.desktop_extra_webviews {
             active.insert(ek.uuid.to_ascii_lowercase());
           }
+          active.extend(locked.storage.reserved_profile_ids().cloned());
           let orphans: Vec<PathBuf> = orphan_candidates
             .into_iter()
             .filter(|(uuid, _)| !valid.contains(uuid) && !active.contains(uuid))
@@ -3562,6 +3470,7 @@ impl SessionManager {
   }
 
   async fn delete_profile_for_key(&self, app: &AppHandle, uuid_str: &str) -> Result<(), String> {
+    if self.inner.lock().await.storage.profile_reserved(uuid_str) { return Err("旧渠道账号的数据目录已保留".into()); }
     #[cfg(desktop)]
     {
       let app_data_dir = {
@@ -4599,63 +4508,7 @@ impl SessionManager {
     }
   }
 
-  pub fn start_observability_loop(self: &Arc<Self>) {
-    let mgr = Arc::clone(self);
-    tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-      loop {
-        mgr.flush_telemetry_tick().await;
-        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-      }
-    });
-  }
-
-  pub fn trigger_telemetry_flush(self: &Arc<Self>) {
-    if !crate::observability::is_telemetry_enabled() {
-      return;
-    }
-    let mgr = Arc::clone(self);
-    tauri::async_runtime::spawn(async move {
-      mgr.flush_telemetry_tick().await;
-    });
-  }
-
-  async fn flush_telemetry_tick(&self) {
-    if !crate::observability::is_telemetry_enabled() {
-      return;
-    }
-    let Some(official_url) = crate::self_hosted_sync::official_server_url() else {
-      return;
-    };
-    let (token_opt, is_pro, locale) = {
-      let locked = self.inner.lock().await;
-      let acct = &locked.store.cloud_account;
-      let is_official = acct.is_logged_in()
-        && crate::self_hosted_sync::same_server_origin(&official_url, &acct.server_url);
-      let tok = is_official.then(|| acct.access_token.clone());
-      let pro = is_official
-        && acct.plan.eq_ignore_ascii_case("pro")
-        && (acct.plan_expires_at_ms == 0 || acct.plan_expires_at_ms > now_ms());
-      let loc = if self.ui_english.load(Ordering::Relaxed) {
-        "en"
-      } else {
-        "zh-CN"
-      };
-      (tok, pro, loc)
-    };
-    let _ = crate::observability::flush_telemetry_once(
-      &official_url,
-      token_opt.as_deref(),
-      is_pro,
-      locale,
-    )
-    .await;
-  }
-
-  async fn build_diagnostic_meta_and_auth(
-    &self,
-  ) -> (serde_json::Value, Option<String>, Option<String>, PathBuf) {
-    let official_url = crate::self_hosted_sync::official_server_url();
+  async fn build_local_diagnostic_meta(&self) -> (serde_json::Value, PathBuf) {
     let locked = self.inner.lock().await;
     let mut provider_counts: HashMap<String, usize> = HashMap::new();
     let mut auth_count = 0usize;
@@ -4667,16 +4520,6 @@ impl SessionManager {
         auth_count += 1;
       }
     }
-    let acct = &locked.store.cloud_account;
-    let is_official = acct.is_logged_in()
-      && official_url
-        .as_deref()
-        .is_some_and(|u| crate::self_hosted_sync::same_server_origin(u, &acct.server_url));
-    let official_token = is_official.then(|| acct.access_token.clone());
-    let is_pro = is_official
-      && acct.plan.eq_ignore_ascii_case("pro")
-      && (acct.plan_expires_at_ms == 0 || acct.plan_expires_at_ms > now_ms());
-
     let meta = serde_json::json!({
       "appVersion": env!("CARGO_PKG_VERSION"),
       "platform": crate::observability::normalized_platform_name(),
@@ -4691,21 +4534,18 @@ impl SessionManager {
       "enableProtocolTransport": locked.store.settings.enable_protocol_transport,
       "autoApprove": locked.store.settings.auto_approve,
       "preventSleep": locked.store.settings.prevent_sleep,
-      "officialAccountLoggedIn": is_official,
-      "isPro": is_pro,
       "cloudSyncProvider": format!("{:?}", locked.store.settings.webdav.provider),
       "autoSyncEnabled": locked.store.settings.webdav.auto_sync_enabled,
-      "telemetryEnabled": locked.store.settings.telemetry_enabled,
     });
-    (meta, official_url, official_token, locked.app_data_dir.clone())
+    (meta, locked.app_data_dir.clone())
   }
 
   pub async fn build_diagnostic_preview(&self) -> crate::observability::DiagnosticPreview {
-    let (meta, official_url, _, _) = self.build_diagnostic_meta_and_auth().await;
+    let (meta, _) = self.build_local_diagnostic_meta().await;
     let (logs_preview, log_lines) = crate::observability::read_sanitized_logs(128 * 1024);
     let byte_size = logs_preview.len();
     crate::observability::DiagnosticPreview {
-      report_server_configured: official_url.is_some(),
+      report_server_configured: false,
       platform: crate::observability::normalized_platform_name().to_string(),
       app_version: env!("CARGO_PKG_VERSION").to_string(),
       os_info: crate::observability::os_info_label(),
@@ -4721,7 +4561,7 @@ impl SessionManager {
     app: &AppHandle,
     summary: Option<String>,
   ) -> Result<crate::observability::DiagnosticSubmitResult, String> {
-    let (meta, _, _, app_data_dir) = self.build_diagnostic_meta_and_auth().await;
+    let (meta, app_data_dir) = self.build_local_diagnostic_meta().await;
     let clean_summary = crate::observability::sanitize_diagnostic_text(
       summary.as_deref().unwrap_or("").trim(),
     );
@@ -4752,7 +4592,6 @@ impl SessionManager {
         .map_err(|e| format!("写入本地诊断日志失败: {e}"))?;
       fallback_dest
     };
-    crate::observability::record_feature("diag.export");
     let path_str = written_path.to_string_lossy().to_string();
     Ok(crate::observability::DiagnosticSubmitResult {
       report_id: None,
@@ -4764,36 +4603,7 @@ impl SessionManager {
     })
   }
 
-  pub async fn submit_diagnostic_report(
-    &self,
-    _app: &AppHandle,
-    summary: Option<String>,
-  ) -> Result<crate::observability::DiagnosticSubmitResult, String> {
-    let (meta, official_url, official_token, _) = self.build_diagnostic_meta_and_auth().await;
-    let Some(base_url) = official_url else {
-      return Err("当前安装包未配置官方日志接收服务，请改用「导出本地日志」发给开发者".to_string());
-    };
-    let clean_summary = summary.as_deref().unwrap_or("").trim();
-    let (logs, log_lines) = crate::observability::read_sanitized_logs(256 * 1024);
-    let byte_size = logs.len();
-    let report_id = crate::observability::submit_diagnostic_report_to_server(
-      &base_url,
-      official_token.as_deref(),
-      clean_summary,
-      &meta,
-      &logs,
-    )
-    .await?;
-    crate::observability::record_feature("diag.submit");
-    Ok(crate::observability::DiagnosticSubmitResult {
-      report_id: Some(report_id.clone()),
-      uploaded: true,
-      saved_local_path: None,
-      log_lines,
-      byte_size,
-      message: format!("脱敏日志已上报，工单号：{report_id}"),
-    })
-  }
+
 }
 
 #[cfg(desktop)]

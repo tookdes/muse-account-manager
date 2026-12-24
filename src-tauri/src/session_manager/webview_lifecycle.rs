@@ -2,7 +2,7 @@ use super::*;
 
 impl SessionManager {
   #[cfg(desktop)]
-  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  #[allow(dead_code)]
   pub async fn set_extra_desktop_webviews(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -98,7 +98,7 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  #[allow(dead_code)]
   pub async fn reload_desktop_webview(
     &self,
     app: &AppHandle,
@@ -916,6 +916,7 @@ impl SessionManager {
     key: AccountKey,
     is_cold_start: bool,
   ) -> Result<ManagerSnapshot, String> {
+    if !key.provider_id.is_muse() { return Err("此版本仅支持 Muse".into()); }
     {
       let locked = self.inner.lock().await;
       if locked.active_group_id.is_none() {
@@ -930,8 +931,6 @@ impl SessionManager {
 
     let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
     if !is_cold_start && !key.provider_id.is_external() {
-      crate::observability::record_feature("account.switch");
-      crate::observability::record_feature(&format!("provider.{}", key.provider_id.as_str()));
     }
 
     let (needs_cue_probe, needs_lw_probe, should_resume_pull) = {
@@ -5839,6 +5838,23 @@ impl SessionManager {
     )
   }
 
+  pub(super) async fn invalidate_cached_credentials_on_web_login(
+    &self,
+    key: &AccountKey,
+    view_instance_id: u64,
+  ) {
+    // Zero identifies a protocol-only probe. It read the imported credentials;
+    // it did not persist them to a WebView or replace them with new credentials.
+    if view_instance_id == 0 {
+      return;
+    }
+    let base_key = base_account_key(key);
+    self.invalidate_windows_protocol_cookie_cache(&base_key);
+    self.invalidate_sync_cookie_cache(&base_key);
+    let pdir = self.inner.lock().await.app_data_dir.join("profiles").join(&key.uuid);
+    Self::clear_deferred_windows_cookies(&pdir);
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn apply_detected_metadata(
     self: &Arc<Self>,
@@ -5868,13 +5884,7 @@ impl SessionManager {
     };
 
     if became_authenticated {
-      self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
-      self.invalidate_sync_cookie_cache(&base_account_key(&key));
-      let pdir = {
-        let locked = self.inner.lock().await;
-        locked.app_data_dir.join("profiles").join(&key.uuid)
-      };
-      Self::clear_deferred_windows_cookies(&pdir);
+      self.invalidate_cached_credentials_on_web_login(&key, view_instance_id).await;
     }
     if let Some(title) = fg_title {
       #[cfg(desktop)]

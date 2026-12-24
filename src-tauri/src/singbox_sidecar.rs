@@ -2357,6 +2357,14 @@ pub struct PoolLocalNode {
   pub url: Url,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingboxExecutablePreference {
+  pub configured_path: String,
+  pub resolved_path: Option<String>,
+  pub error: Option<String>,
+}
+
 #[cfg(desktop)]
 mod desktop_runtime {
   use super::*;
@@ -2497,21 +2505,56 @@ mod desktop_runtime {
     false
   }
 
-  pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
+  fn checked_binary(path: &std::path::Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+      return Err("请选择 sing-box 可执行文件的绝对路径".to_string());
+    }
+    #[cfg(windows)]
+    if !path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("exe")) {
+      return Err("请选择 sing-box.exe 文件".to_string());
+    }
+    if !path.is_file() {
+      return Err("指定的 sing-box 可执行文件不存在".to_string());
+    }
+    path.canonicalize().map_err(|err| format!("无法读取 sing-box 路径: {err}"))
+  }
+
+  // Return the actual absolute PATH hit: Command::new("sing-box.exe") can
+  // otherwise search the application directory before PATH again on Windows.
+  fn choose_binary(
+    explicit: Option<&std::path::Path>,
+    system: Option<PathBuf>,
+    bundled: Option<PathBuf>,
+    development: Option<PathBuf>,
+    external_only: bool,
+  ) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+      return checked_binary(path); // Never silently fall back from an explicit choice.
+    }
+    let choices = if external_only {
+      // The Windows build intentionally does not ship sing-box. Do not pick up
+      // an old adjacent sidecar left by an upgraded installation.
+      [system, None, None]
+    } else {
+      [bundled, development, system]
+    };
+    for path in choices.into_iter().flatten() {
+      if let Ok(resolved) = checked_binary(&path) {
+        return Ok(resolved);
+      }
+    }
+    Err("未找到 sing-box，请设置本机已有的可执行文件绝对路径或将其目录加入 PATH".to_string())
+  }
+
+  fn resolve_singbox_binary_with_choice(explicit: Option<&std::path::Path>) -> Result<PathBuf, String> {
     #[cfg(windows)]
     let exe_name = "sing-box.exe";
     #[cfg(not(windows))]
     let exe_name = "sing-box";
 
-    if let Ok(cur_exe) = std::env::current_exe() {
-      if let Some(dir) = cur_exe.parent() {
-        let bundled = dir.join(exe_name);
-        if bundled.is_file() {
-          return Ok(bundled);
-        }
-      }
-    }
-
+    let bundled = std::env::current_exe().ok().and_then(|path| {
+      path.parent().map(|dir| dir.join(exe_name))
+    });
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target_triple = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
       "aarch64-apple-darwin"
@@ -2524,34 +2567,168 @@ mod desktop_runtime {
     } else {
       ""
     };
-    if !target_triple.is_empty() {
+    let development = if !target_triple.is_empty() && cfg!(any(debug_assertions, test)) {
       let dev_name = if cfg!(windows) {
         format!("sing-box-{target_triple}.exe")
       } else {
         format!("sing-box-{target_triple}")
       };
-      let dev_path = manifest_dir.join("binaries").join(&dev_name);
-      if dev_path.is_file() {
-        return Ok(dev_path);
-      }
-    }
+      Some(manifest_dir.join("binaries").join(dev_name))
+    } else {
+      None
+    };
 
-    if which_in_path(exe_name).is_some() {
-      return Ok(PathBuf::from(exe_name));
-    }
+    choose_binary(explicit, which_in_path(exe_name), bundled, development, cfg!(windows))
+  }
 
-    Err("未找到内置 sing-box 核心可执行文件，请检查安装完整性或运行 scripts/fetch-sing-box.mjs".to_string())
+  #[cfg(test)]
+  pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
+    resolve_singbox_binary_with_choice(None)
   }
 
   fn which_in_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
+      if !dir.is_absolute() {
+        continue;
+      }
       let cand = dir.join(bin);
       if cand.is_file() {
         return Some(cand);
       }
     }
     None
+  }
+
+  #[cfg(windows)]
+  fn preference_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_local_data_dir()
+      .map_err(|err| format!("无法获取本机应用数据目录: {err}"))?;
+    Ok(dir.join("sing-box-executable-path.txt"))
+  }
+
+  #[cfg(windows)]
+  fn read_preference(app: &AppHandle) -> Result<String, String> {
+    match std::fs::read_to_string(preference_file(app)?) {
+      Ok(path) => Ok(path.trim().to_string()),
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+      Err(err) => Err(format!("无法读取本机 sing-box 路径设置: {err}")),
+    }
+  }
+
+  fn resolve_runtime_binary(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+      let pref = read_preference(app)?;
+      let explicit = (!pref.is_empty()).then(|| std::path::Path::new(&pref));
+      resolve_singbox_binary_with_choice(explicit)
+    }
+    #[cfg(not(windows))]
+    {
+      let _ = app;
+      resolve_singbox_binary_with_choice(None)
+    }
+  }
+
+  #[cfg(windows)]
+  pub fn get_executable_path(app: &AppHandle) -> Result<SingboxExecutablePreference, String> {
+    let configured_path = read_preference(app)?;
+    let explicit = (!configured_path.is_empty()).then(|| std::path::Path::new(&configured_path));
+    let (resolved_path, error) = match resolve_singbox_binary_with_choice(explicit) {
+      Ok(path) => (Some(path.to_string_lossy().into_owned()), None),
+      Err(err) => (None, Some(err)),
+    };
+    Ok(SingboxExecutablePreference { configured_path, resolved_path, error })
+  }
+
+  #[cfg(windows)]
+  fn confirm_singbox_identity(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // This tests only the explicitly selected local executable. No shell or
+    // command-line fragments, no user configuration, and no network request.
+    let mut child = Command::new(path)
+      .arg("version")
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::null())
+      .creation_flags(0x0800_0000)
+      .spawn()
+      .map_err(|err| format!("无法执行 sing-box version: {err}"))?;
+    crate::platform::assign_child_to_kill_on_close_job(&child);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+      match child.try_wait() {
+        Ok(Some(_)) => {
+          let output = child.wait_with_output().map_err(|err| format!("读取 sing-box 版本失败: {err}"))?;
+          let version = String::from_utf8_lossy(&output.stdout);
+          if output.status.success() && version.lines().any(|line| line.starts_with("sing-box version ")) {
+            return Ok(());
+          }
+          return Err("指定程序未返回有效的 sing-box 版本信息".to_string());
+        }
+        Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+        _ => {
+          let _ = child.kill();
+          let _ = child.wait();
+          return Err("无法确认 sing-box 版本（执行失败或超时）".to_string());
+        }
+      }
+    }
+  }
+
+  #[cfg(windows)]
+  pub fn set_executable_path(app: &AppHandle, path: String) -> Result<SingboxExecutablePreference, String> {
+    let path = path.trim();
+    let dest = preference_file(app)?;
+    if path.is_empty() {
+      match std::fs::remove_file(dest) {
+        Ok(()) => {},
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+        Err(err) => return Err(format!("无法清除本机 sing-box 路径设置: {err}")),
+      }
+    } else {
+      let binary = checked_binary(std::path::Path::new(path))?;
+      confirm_singbox_identity(&binary)?;
+      let parent = dest.parent().ok_or_else(|| "无效的设置目录".to_string())?;
+      std::fs::create_dir_all(parent).map_err(|err| format!("无法创建本机设置目录: {err}"))?;
+      let tmp = parent.join(format!("sing-box-executable-path-{}.tmp", uuid::Uuid::new_v4()));
+      let result = std::fs::write(&tmp, path.as_bytes()).and_then(|_| std::fs::rename(&tmp, &dest));
+      if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("无法保存本机 sing-box 路径设置: {err}"));
+      }
+    }
+    // Do not interrupt live connections or modify a separately running user's
+    // sing-box service. Our own sidecar switches when reconciled or restarted.
+    get_executable_path(app)
+  }
+
+  #[cfg(test)]
+  mod path_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_and_system_path_precedence_never_silently_fallback() {
+      let dir = std::env::temp_dir().join(format!("maam-sb-path-{}", uuid::Uuid::new_v4()));
+      std::fs::create_dir_all(&dir).unwrap();
+      let paths: Vec<PathBuf> = ["configured.exe", "system.exe", "bundled.exe", "dev.exe"]
+        .into_iter().map(|name| {
+          let path = dir.join(name);
+          std::fs::write(&path, b"fixture").unwrap();
+          path
+        }).collect();
+      let choose = |explicit, prefer_system| {
+        choose_binary(explicit, Some(paths[1].clone()), Some(paths[2].clone()), Some(paths[3].clone()), prefer_system)
+      };
+      assert_eq!(choose(None, true).unwrap(), paths[1].canonicalize().unwrap());
+      assert_eq!(choose(None, false).unwrap(), paths[2].canonicalize().unwrap());
+      assert!(choose_binary(None, None, Some(paths[2].clone()), Some(paths[3].clone()), true).is_err());
+      assert_eq!(choose(Some(paths[0].as_path()), true).unwrap(), paths[0].canonicalize().unwrap());
+      let missing = dir.join("missing.exe");
+      assert!(choose(Some(missing.as_path()), true).is_err());
+      assert!(choose(Some(std::path::Path::new("sing-box.exe")), true).is_err());
+      std::fs::remove_dir_all(dir).unwrap();
+    }
   }
 
   fn allocate_free_ports(count: usize) -> Result<Vec<u16>, String> {
@@ -3122,19 +3299,21 @@ mod desktop_runtime {
       hasher.update(b"\n");
     }
     let next_hash = format!("{:x}", hasher.finalize());
+    let bin = resolve_runtime_binary(app)?;
 
     {
       let lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
       if let Ok(mut guard) = lock.lock() {
         if let Some(ref mut existing) = *guard {
-          if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
+          if existing.config_hash == next_hash
+            && existing.bin_path == bin
+            && matches!(existing.child.try_wait(), Ok(None)) {
             return Ok(());
           }
         }
       }
     }
 
-    let bin = resolve_singbox_binary()?;
     let rt_dir = runtime_dir(app)?;
 
     let mut active_items = flat_items;
@@ -3327,7 +3506,7 @@ mod desktop_runtime {
     enable_ipv6: bool,
   ) -> Result<crate::platform::ProxyTestResult, String> {
     let _ = build_manual_proxy_outbound(landing_url, "out_chain_0", Some("out_relay"), None)?;
-    let bin = resolve_singbox_binary()?;
+    let bin = resolve_runtime_binary(app)?;
     let port = *allocate_free_ports(1)?
       .first()
       .ok_or_else(|| "分配本地链式测速端口失败".to_string())?;
@@ -3420,7 +3599,7 @@ mod desktop_runtime {
     enable_ipv6: bool,
     route_tag: &str,
   ) -> Result<crate::platform::ProxyTestResult, String> {
-    let bin = resolve_singbox_binary()?;
+    let bin = resolve_runtime_binary(app)?;
     let rt_dir = runtime_dir(app)?;
     let bypass_iface = if bypass_tun {
       detect_physical_bypass_interface()
@@ -3773,7 +3952,7 @@ mod desktop_runtime {
       return Ok(Vec::new());
     }
 
-    let bin = resolve_singbox_binary()?;
+    let bin = resolve_runtime_binary(app)?;
     let bypass_iface = if bypass_tun {
       detect_physical_bypass_interface()
     } else {
@@ -3833,6 +4012,9 @@ pub use desktop_runtime::{
   probe_subscription_node_temp, recent_runtime_stderr_hint, shutdown_all, sync_pools, sync_runtime,
   test_subscription_nodes_temp,
 };
+
+#[cfg(all(desktop, windows))]
+pub use desktop_runtime::{get_executable_path, set_executable_path};
 
 #[cfg(not(desktop))]
 pub fn is_runtime_alive() -> bool {

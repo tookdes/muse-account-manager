@@ -22,19 +22,8 @@ use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
 const EVENT_SCOPE_DEFAULT: &str = "diehao-self-hosted-v1";
-const RAW_OFFICIAL_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
-  Some(v) => v,
-  None => "",
-};
-
-pub fn official_server_url() -> Option<String> {
-  let clean = RAW_OFFICIAL_SERVER_URL.trim().trim_end_matches('/');
-  if clean.starts_with("https://") || clean.starts_with("http://") {
-    Some(clean.to_string())
-  } else {
-    None
-  }
-}
+// Personal builds have no vendor-operated sync endpoint.
+pub fn official_server_url() -> Option<String> { None }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -256,39 +245,50 @@ pub fn same_server_origin(a: &str, b: &str) -> bool {
     && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
-const LEGACY_OFFICIAL_SERVER_URLS: &[&str] = &["https://ldjx7.dpdns.org"];
+// The previous app had two known author-operated sync origins. This edition
+// must not reopen them merely because the same local database was upgraded.
+const RETIRED_OFFICIAL_SYNC_HOSTS: &[&str] = &["ldjx7.dpdns.org", "api.diehao.top"];
+pub(crate) const RETIRED_OFFICIAL_SYNC_NOTICE: &str =
+  "已停用旧版官方云同步；本地 Muse 账号已保留，可改用自己的同步服务器";
 
-pub fn is_legacy_official_server_url(raw: &str) -> bool {
-  LEGACY_OFFICIAL_SERVER_URLS
-    .iter()
-    .any(|legacy| same_server_origin(raw, legacy))
+pub(crate) fn is_retired_official_server_url(raw: &str) -> bool {
+  Url::parse(raw.trim()).ok().is_some_and(|url| {
+    url.host_str().is_some_and(|host| {
+      RETIRED_OFFICIAL_SYNC_HOSTS.iter().any(|known| host.trim_end_matches('.').eq_ignore_ascii_case(known))
+    })
+  })
 }
 
-pub fn migrate_legacy_official_server_urls(store: &mut crate::storage::AccountsStoreFile) -> bool {
-  let Some(official) = official_server_url() else {
-    return false;
-  };
-  migrate_legacy_official_server_urls_to(store, &official)
+pub(crate) fn reject_retired_official_server_url(raw: &str) -> Result<(), String> {
+  if is_retired_official_server_url(raw) {
+    Err(RETIRED_OFFICIAL_SYNC_NOTICE.to_string())
+  } else {
+    Ok(())
+  }
 }
 
-fn migrate_legacy_official_server_urls_to(
-  store: &mut crate::storage::AccountsStoreFile,
-  official: &str,
-) -> bool {
+pub(crate) fn disconnect_retired_official_sync(store: &mut crate::storage::AccountsStoreFile) -> bool {
   let mut changed = false;
-  if !store.cloud_account.server_url.trim().is_empty()
-    && is_legacy_official_server_url(&store.cloud_account.server_url)
-    && !same_server_origin(&store.cloud_account.server_url, official)
-  {
-    store.cloud_account.server_url = official.to_string();
+  if is_retired_official_server_url(&store.cloud_account.server_url) {
+    // This is only the old app's sync account, never a Muse account/session.
+    store.cloud_account = crate::storage::CloudAccountSession::default();
     changed = true;
   }
-  if store.settings.webdav.provider == CloudSyncProvider::SelfHosted
-    && !store.settings.webdav.url.trim().is_empty()
-    && is_legacy_official_server_url(&store.settings.webdav.url)
-    && !same_server_origin(&store.settings.webdav.url, official)
-  {
-    store.settings.webdav.url = official.to_string();
+  let w = &store.settings.webdav;
+  // The Gist provider does not use its URL field. A stale URL there must not
+  // discard unrelated Gist credentials or disable a working custom sync.
+  if w.provider != CloudSyncProvider::GithubGist && is_retired_official_server_url(&w.url) {
+    store.settings.webdav = WebDavConfig {
+      sync_device_id: w.sync_device_id.clone(),
+      sync_passphrase: w.sync_passphrase.clone(),
+      auto_sync_enabled: false,
+      sync_realtime_enabled: false,
+      auto_pull_on_startup: false,
+      auto_push_on_auth: false,
+      auto_pull_on_resume: false,
+      last_sync_status: RETIRED_OFFICIAL_SYNC_NOTICE.to_string(),
+      ..WebDavConfig::default()
+    };
     changed = true;
   }
   changed
@@ -1685,21 +1685,65 @@ mod tests {
   }
 
   #[test]
-  fn migrate_legacy_official_server_urls_rewrites_only_legacy_official() {
-    let mut store = crate::storage::AccountsStoreFile::default();
-    store.cloud_account.server_url = "https://ldjx7.dpdns.org".to_string();
-    store.settings.webdav.provider = CloudSyncProvider::SelfHosted;
-    store.settings.webdav.url = "https://ldjx7.dpdns.org/".to_string();
-    assert!(migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
-    assert_eq!(store.cloud_account.server_url, "https://api.diehao.top");
-    assert_eq!(store.settings.webdav.url, "https://api.diehao.top");
-    assert!(!migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
+  fn disconnect_old_official_sync_keeps_local_accounts_and_custom_sync() {
+    for old in ["https://ldjx7.dpdns.org/", "https://API.DIEHAO.TOP.:8443/v1"] {
+      let mut store = crate::storage::AccountsStoreFile::default();
+      store.accounts.push(serde_json::from_value(json!({
+        "providerId":"muse", "uuid":"00000000-0000-4000-a000-000000000001",
+        "alias":"offline test", "createdAtMs":1
+      })).unwrap());
+      let accounts = store.accounts.clone();
+      store.cloud_account.server_url = old.to_string();
+      store.cloud_account.access_token = "synthetic-token".into();
+      store.settings.webdav.provider = CloudSyncProvider::SelfHosted;
+      store.settings.webdav.url = old.into();
+      store.settings.webdav.auth_token = "synthetic-token".into();
+      store.settings.webdav.sync_passphrase = "offline-passphrase".into();
+      store.settings.webdav.auto_sync_enabled = true;
+      assert!(disconnect_retired_official_sync(&mut store));
+      assert_eq!(store.accounts, accounts);
+      assert_eq!(store.cloud_account, crate::storage::CloudAccountSession::default());
+      let w = &store.settings.webdav;
+      assert!(w.url.is_empty() && w.auth_token.is_empty());
+      assert!(!w.auto_sync_enabled && !w.sync_realtime_enabled);
+      assert!(!w.auto_pull_on_startup && !w.auto_push_on_auth && !w.auto_pull_on_resume);
+      assert_eq!(w.sync_passphrase, "offline-passphrase");
+      assert!(!disconnect_retired_official_sync(&mut store));
+    }
 
-    store.cloud_account.server_url = "https://my-self-host.example.com".to_string();
-    store.settings.webdav.provider = CloudSyncProvider::Webdav;
-    store.settings.webdav.url = "https://ldjx7.dpdns.org".to_string();
-    assert!(!migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
-    assert_eq!(store.cloud_account.server_url, "https://my-self-host.example.com");
-    assert_eq!(store.settings.webdav.url, "https://ldjx7.dpdns.org");
+    let mut store = crate::storage::AccountsStoreFile::default();
+    store.cloud_account.server_url = "https://api.diehao.top".into();
+    store.settings.webdav.provider = CloudSyncProvider::SelfHosted;
+    store.settings.webdav.url = "https://my-self-host.example.com".into();
+    store.settings.webdav.auth_token = "synthetic-custom-token".into();
+    store.settings.webdav.auto_sync_enabled = true;
+    let custom = store.settings.webdav.clone();
+    assert!(disconnect_retired_official_sync(&mut store));
+    assert_eq!(store.settings.webdav, custom);
+    store.cloud_account.server_url = "https://my-self-host.example.com".into();
+    store.settings.webdav.provider = CloudSyncProvider::GithubGist;
+    store.settings.webdav.url = "https://ldjx7.dpdns.org".into(); // unused by Gist
+    let unchanged = store.clone();
+    assert!(!disconnect_retired_official_sync(&mut store));
+    assert_eq!(store, unchanged);
+  }
+
+  #[test]
+  fn retired_vendor_sync_endpoints_are_not_reintroduced_by_config_validation() {
+    use crate::sync_bundle::{normalize_http_sync_url, normalize_relay_base_url, normalize_webdav_target};
+
+    for url in ["https://ldjx7.dpdns.org/", "https://API.DIEHAO.TOP.:8443/sync"] {
+      assert!(normalize_self_hosted_url(url).is_err());
+      assert!(normalize_http_sync_url(url, "测试").is_err());
+      assert!(normalize_webdav_target(url, None).is_err());
+      assert!(normalize_relay_base_url(url).is_err());
+    }
+    for url in ["https://sync.example.com", "https://api.diehao.top.example.org", "https://not-api.diehao.top"] {
+      assert!(normalize_self_hosted_url(url).is_ok());
+      assert!(normalize_http_sync_url(url, "测试").is_ok());
+      assert!(normalize_webdav_target(url, None).is_ok());
+      assert!(normalize_relay_base_url(url).is_ok());
+    }
+    assert!(normalize_self_hosted_url("http://192.168.1.50:8787").is_ok());
   }
 }

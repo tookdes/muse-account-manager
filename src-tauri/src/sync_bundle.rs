@@ -35,10 +35,7 @@ pub const MAX_SYNC_BODY_BYTES: usize = 128 * 1024 * 1024;
 const SYNC_BUNDLE_GZIP_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SYNC_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
-pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
-  Some(v) => v,
-  None => "",
-};
+pub const OFFICIAL_RELAY_URL: &str = "";
 type _HmacCheck = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1021,6 +1018,7 @@ pub fn normalize_relay_base_url(raw: &str) -> Result<String, String> {
   if effective.is_empty() {
     return Err("请先填写 Cloudflare Worker 中转地址（https://...）".to_string());
   }
+  crate::self_hosted_sync::reject_retired_official_server_url(effective)?;
   let parsed = Url::parse(effective).map_err(|_| "中转服务地址格式无效".to_string())?;
   if parsed.scheme() != "https" {
     return Err("出于安全考虑，加密中转通道仅支持 HTTPS 地址".to_string());
@@ -1469,6 +1467,7 @@ pub fn normalize_http_sync_url(raw_url: &str, label: &str) -> Result<String, Str
   if trimmed.is_empty() {
     return Err(format!("请填写 {label} 地址"));
   }
+  crate::self_hosted_sync::reject_retired_official_server_url(trimmed)?;
   let parsed = Url::parse(trimmed).map_err(|_| format!("{label} 地址格式无效"))?;
   let scheme = parsed.scheme().to_ascii_lowercase();
   let host = parsed
@@ -2294,6 +2293,7 @@ pub fn normalize_webdav_target(
   if trimmed_url.is_empty() {
     return Err("请填写 WebDAV 服务地址（如 https://dav.jianguoyun.com/dav/diehao/）".to_string());
   }
+  crate::self_hosted_sync::reject_retired_official_server_url(trimmed_url)?;
   let mut parsed = Url::parse(trimmed_url).map_err(|_| "WebDAV 服务地址格式无效".to_string())?;
   let scheme = parsed.scheme().to_ascii_lowercase();
   let host = parsed

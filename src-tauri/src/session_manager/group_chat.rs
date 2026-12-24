@@ -2,22 +2,8 @@ use super::*;
 
 impl SessionManager {
   pub(crate) fn normalize_group_member_key(raw: &AccountKey) -> Option<AccountKey> {
-    if raw.provider_id.is_cue() {
-      let (base, role) = parse_cue_role_uuid(&raw.uuid)?;
-      let uuid = match role {
-        Some(uid) => format_cue_role_uuid(&base, &uid),
-        None => base,
-      };
-      Some(AccountKey {
-        provider_id: raw.provider_id.clone(),
-        uuid,
-      })
-    } else {
-      normalize_uuid(&raw.uuid).map(|uuid| AccountKey {
-        provider_id: raw.provider_id.clone(),
-        uuid,
-      })
-    }
+    if !raw.provider_id.is_muse() { return None; }
+    normalize_uuid(&raw.uuid).map(|uuid| AccountKey { provider_id: ProviderId::muse(), uuid })
   }
 
   pub(super) fn find_group_member_account_locked<'a>(
@@ -1126,149 +1112,6 @@ impl SessionManager {
     Ok(self.get_snapshot().await)
   }
 
-  #[allow(clippy::too_many_arguments)]
-  pub async fn upsert_external_agent(
-    &self,
-    id: Option<String>,
-    kind: ExternalAgentKind,
-    name: String,
-    base_url: String,
-    api_key: String,
-    model: String,
-    command: String,
-    args: Vec<String>,
-    workdir: Option<String>,
-    provider_preset: Option<String>,
-    supports_vision: Option<bool>,
-    enable_computer_use: Option<bool>,
-    avatar_url: Option<String>,
-  ) -> Result<ManagerSnapshot, String> {
-    let mut locked = self.inner.lock().await;
-    let existing_pos = id
-      .as_deref()
-      .and_then(normalize_uuid)
-      .and_then(|norm_id| locked.store.external_agents.iter().position(|e| e.id == norm_id));
-    let created_at = existing_pos.map(|pos| locked.store.external_agents[pos].created_at_ms);
-
-    let mut record = group_transport::normalize_external_agent_input(
-      id.as_deref(),
-      kind,
-      &name,
-      &base_url,
-      &api_key,
-      &model,
-      &command,
-      args,
-      workdir.as_deref(),
-      provider_preset.as_deref().unwrap_or(""),
-      supports_vision.unwrap_or(false),
-      enable_computer_use.unwrap_or(false),
-      avatar_url.as_deref(),
-      created_at,
-    )?;
-
-    let local_dev_id = locked.store.settings.webdav.ensure_device_id();
-    let existing_remote = existing_pos.and_then(|pos| {
-      let ex = &locked.store.external_agents[pos];
-      if ex
-        .host_device_id
-        .as_deref()
-        .is_some_and(|hid| hid != local_dev_id)
-      {
-        Some((ex.host_device_id.clone(), ex.host_device_name.clone()))
-      } else {
-        None
-      }
-    });
-    if let Some((hid, hname)) = existing_remote {
-      record.host_device_id = hid;
-      record.host_device_name = hname;
-    } else if record.requires_host_binding() {
-      record.host_device_id = Some(local_dev_id);
-      record.host_device_name = Some(crate::self_hosted_sync::default_device_name());
-    } else {
-      record.host_device_id = None;
-      record.host_device_name = None;
-    }
-
-    let prev_agents = locked.store.external_agents.clone();
-    let prev_groups = locked.store.group_chats.clone();
-    if let Some(pos) = existing_pos {
-      let old_key = locked.store.external_agents[pos].account_key();
-      let new_key = record.account_key();
-      locked.store.external_agents[pos] = record;
-      if old_key != new_key {
-        for group in &mut locked.store.group_chats {
-          for m in &mut group.members {
-            if *m == old_key {
-              *m = new_key.clone();
-            }
-          }
-          for mr in &mut group.member_roles {
-            if mr.member == old_key {
-              mr.member = new_key.clone();
-            }
-          }
-          for tb in &mut group.thread_bindings {
-            if tb.member == old_key {
-              tb.member = new_key.clone();
-            }
-          }
-        }
-      }
-    } else {
-      locked.store.external_agents.push(record);
-    }
-
-    if let Err(err) = locked.persist_metadata() {
-      locked.store.external_agents = prev_agents;
-      locked.store.group_chats = prev_groups;
-      return Err(err);
-    }
-    self.mark_store_dirty();
-
-    Ok(Self::snapshot_from_locked(&locked))
-  }
-
-  pub async fn delete_external_agent(&self, id: String) -> Result<ManagerSnapshot, String> {
-    let norm_id = normalize_uuid(&id).ok_or_else(|| "外部成员 ID 格式非法".to_string())?;
-    let mut locked = self.inner.lock().await;
-    let pos = locked
-      .store
-      .external_agents
-      .iter()
-      .position(|e| e.id == norm_id)
-      .ok_or_else(|| "未找到对应的外部成员".to_string())?;
-    let removed_key = locked.store.external_agents[pos].account_key();
-    let previous = locked.store.clone();
-
-    locked.store.external_agents.remove(pos);
-    locked.store.cue_direct_chats.retain(|c| {
-      !(c.provider_id.as_ref() == Some(&removed_key.provider_id)
-        && c.account_uuid == removed_key.uuid)
-    });
-    for group in &mut locked.store.group_chats {
-      group.members.retain(|m| m != &removed_key);
-      group.member_roles.retain(|mr| mr.member != removed_key);
-      group.thread_bindings.retain(|tb| tb.member != removed_key);
-    }
-
-    if let Err(err) = locked.persist_metadata() {
-      locked.store = previous;
-      return Err(err);
-    }
-    if locked.active_slot.as_ref().is_some_and(|s| s.account_key == removed_key) {
-      locked.active_slot = None;
-    }
-
-    #[cfg(desktop)]
-    locked
-      .group_context_synced
-      .retain(|(_, k), _| k != &removed_key);
-
-    Ok(Self::snapshot_from_locked(&locked))
-  }
-
   pub async fn update_group_workflow(
     &self,
     group_id: String,
@@ -1807,7 +1650,6 @@ impl SessionManager {
     reply_to_id: Option<String>,
     template_id: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
-    crate::observability::record_feature("chat.group.send");
     self
       .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, template_id, None)
       .await
@@ -1860,7 +1702,6 @@ impl SessionManager {
         .to_string();
 
       let group_automation_allowed = crate::extensions::is_group_automation_available(app).await;
-      crate::observability::record_feature("chat.group.send");
       let (snap, user_msg_id, workflow_mode, dispatch_jobs) = {
         let mut locked = self.inner.lock().await;
         if !locked.conflicts.is_empty() {
@@ -4781,7 +4622,7 @@ mod tests {
       &hark_key,
       "muse://session/abc123"
     ));
-    assert!(SessionManager::is_valid_group_thread_binding_url(
+    assert!(!SessionManager::is_valid_group_thread_binding_url(
       &hark_key,
       "https://app.hark.com/chat/conv-1"
     ));
