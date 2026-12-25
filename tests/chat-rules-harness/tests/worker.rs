@@ -79,6 +79,10 @@ impl SessionManager {
 pub struct Wire {
   history: HashMap<(String, String), Value>,
   sent: Vec<(String, String, String)>,
+  opens: usize,
+  cards_fail: bool,
+  cards: Value,
+  approved: Vec<(String, String)>,
 }
 thread_local! {static W:std::cell::RefCell<Wire>=std::cell::RefCell::new(Wire::default());}
 pub mod protocol_muse {
@@ -88,6 +92,7 @@ pub mod protocol_muse {
     pub struct Client(String);
     impl Client {
       pub async fn open(_: Option<&Url>, cookie: &str) -> Result<Self, String> {
+        W.with(|w| w.borrow_mut().opens += 1);
         Ok(Self(cookie.into()))
       }
       pub async fn sessions(&mut self) -> Result<Vec<Session>, String> {
@@ -114,10 +119,18 @@ pub mod protocol_muse {
         chat_rule_events::history(&v, sid)
       }
       pub async fn cards(&mut self) -> Result<Snapshot, String> {
-        Err("fixture error".into())
+        if W.with(|w| w.borrow().cards_fail) {
+          Err("fixture error".into())
+        } else {
+          W.with(|w| {
+            let val = w.borrow().cards.clone();
+            chat_rule_events::cards(&if val.is_null() { json!([]) } else { val })
+          })
+        }
       }
-      pub async fn approve(&mut self, _: &Card) -> Result<(), String> {
-        panic!("not approved")
+      pub async fn approve(&mut self, c: &Card) -> Result<(), String> {
+        W.with(|w| w.borrow_mut().approved.push((self.0.clone(), c.id.clone())));
+        Ok(())
       }
       pub async fn reply(&mut self, sid: &str, _: &str, text: &str) -> Result<(), String> {
         W.with(|w| {
@@ -190,18 +203,36 @@ mod worker {
     };
     let msg = |n, role: &str, text: &str| json!({"seq":n,"message_id":format!("m{n}"),"status":"done","role":role,"text":text});
     let mut cursor = HashMap::new();
+    let mut transport = RuleTransport::default();
     let base = json!([msg(1, "assistant", "A history")]);
     for s in ["main", "side", "unselected", "deleted_sid"] {
       set("a", s, base.clone())
     }
-    set("b", "main", base);
-    m.rule_poll(&AppHandle, &c, "a", &mut cursor).await.unwrap();
+    set("b", "main", base.clone());
+    set("a", "unavailable", base);
+    m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
     assert!(W.with(|w| w.borrow().sent.is_empty()));
     for s in ["main", "side", "unselected", "deleted_sid"] {
-      set("a", s, json!([msg(2, "assistant", "A two")]))
+      set(
+        "a",
+        s,
+        json!([
+          msg(1, "assistant", "A history"),
+          msg(2, "assistant", "A two")
+        ]),
+      )
     }
     set("b", "main", json!([msg(2, "assistant", "A two")]));
-    m.rule_poll(&AppHandle, &c, "a", &mut cursor).await.unwrap();
+    m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
+    assert_eq!(
+      W.with(|w| w.borrow().opens),
+      1,
+      "healthy polls reuse one negotiated transport"
+    );
     assert_eq!(
       W.with(|w| w.borrow().sent.clone()),
       vec![
@@ -209,34 +240,60 @@ mod worker {
         ("a".into(), "side".into(), " B ".into())
       ]
     );
+    // Trigger a partial history outage; one session won't block the other
+    // session's status or clear its durable fence.
+    W.with(|w| {
+      w.borrow_mut()
+        .history
+        .remove(&("a".into(), "unavailable".into()))
+    });
     set(
       "a",
       "main",
-      json!([msg(3, "user", " B "), msg(4, "assistant", "A echo")]),
+      json!([
+        msg(2, "assistant", "A two"),
+        msg(3, "user", " B "),
+        msg(4, "assistant", "A echo")
+      ]),
     );
-    m.rule_poll(&AppHandle, &c, "a", &mut cursor).await.unwrap();
+    let status = m
+      .rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
+    assert!(status.contains("等待新的人工消息"));
     assert_eq!(W.with(|w| w.borrow().sent.len()), 2);
     set(
       "a",
       "main",
       json!([
+        msg(4, "assistant", "A echo"),
         msg(5, "user", "new human turn"),
         msg(6, "assistant", "A again")
       ]),
     );
-    m.rule_poll(&AppHandle, &c, "a", &mut cursor).await.unwrap();
+    m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
     assert_eq!(W.with(|w| w.borrow().sent.len()), 3);
+    assert_eq!(
+      W.with(|w| w.borrow().opens),
+      2,
+      "failed read caused a fresh transport"
+    );
     // Do not respond to older matching text if a subsequent assistant message supersedes it.
     set(
       "a",
       "main",
       json!([
+        msg(6, "assistant", "A again"),
         msg(7, "user", "one more"),
         msg(8, "assistant", "A should be ignored"),
         msg(9, "assistant", "never mind")
       ]),
     );
-    m.rule_poll(&AppHandle, &c, "a", &mut cursor).await.unwrap();
+    m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
     assert_eq!(W.with(|w| w.borrow().sent.len()), 3);
     // Saving a new config invalidates the old worker's ability to dispatch even in-flight.
     m.rule_save(vec![], c.version).await.unwrap();
@@ -245,8 +302,106 @@ mod worker {
       "side",
       json!([msg(3, "user", "new"), msg(4, "assistant", "A")]),
     );
-    m.rule_poll(&AppHandle, &c, "a", &mut cursor).await.unwrap();
+    m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
     assert_eq!(W.with(|w| w.borrow().sent.len()), 3);
+  }
+  #[tokio::test]
+  async fn failing_unrelated_chat_and_planned_rotation_do_not_starve_site_rules() {
+    let dir = std::env::temp_dir().join(format!("muse-site-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = SessionManager {
+      inner: tokio::sync::Mutex::new(Inner {
+        legacy_approval_used_this_run: false,
+        app_data_dir: dir.clone(),
+        chat_rule_config: Config::default(),
+        chat_rule_status: HashMap::new(),
+        chat_rules_error: None,
+        store: Store {
+          settings: Settings {
+            auto_approve: false,
+          },
+          accounts: vec![Account {
+            uuid: "a".into(),
+            provider_id: ProviderId,
+            auth_state: AuthState::Authenticated,
+          }],
+        },
+      }),
+    };
+    let mut r = Rule {
+      id: "site".into(),
+      enabled: true,
+      account: "a".into(),
+      sessions: vec!["side".into()],
+      action: Action::Site {
+        host: "shop.example".into(),
+      },
+    };
+    let site = r.clone();
+    r.id = "reply".into();
+    r.sessions = vec!["unavailable".into()];
+    r.action = Action::Reply {
+      contains: "A".into(),
+      text: "B".into(),
+    };
+    let c = m.rule_save(vec![site, r], 0).await.unwrap().config;
+    let mut cur = HashMap::new();
+    let mut transport = RuleTransport::default();
+    m.rule_poll(&AppHandle, &c, "a", &mut cur, &mut transport)
+      .await
+      .unwrap();
+    let card = |id: &str| json!({"approval_id":id,"approval_type":"egress","session_id":"side","status":"pending","host":"shop.example","method":"GET","url":"https://shop.example/test","message_revision":3,"decision_options":["allow_once"]});
+    W.with(|w| w.borrow_mut().cards = json!([card("first")]));
+    m.rule_poll(&AppHandle, &c, "a", &mut cur, &mut transport)
+      .await
+      .unwrap();
+    assert_eq!(
+      W.with(|w| w.borrow().approved.clone()),
+      vec![("a".into(), "first".into())]
+    );
+    // Simulate the unavailable chat becoming reachable so an otherwise healthy
+    // connection can reach its planned expiry. A new approval in that interval is new.
+    W.with(|w| {
+      w.borrow_mut()
+        .history
+        .insert(("a".into(), "unavailable".into()), json!([]))
+    });
+    m.rule_poll(&AppHandle, &c, "a", &mut cur, &mut transport)
+      .await
+      .unwrap();
+    transport.opened = Some(Instant::now() - Duration::from_secs(181));
+    W.with(|w| w.borrow_mut().cards = json!([card("first"), card("second")]));
+    m.rule_poll(&AppHandle, &c, "a", &mut cur, &mut transport)
+      .await
+      .unwrap();
+    assert_eq!(
+      W.with(|w| w.borrow().approved.clone()),
+      vec![("a".into(), "first".into()), ("a".into(), "second".into())]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+  #[tokio::test]
+  async fn transport_reconnects_on_route_credentials_or_expiry() {
+    let mut t = RuleTransport::default();
+    let mut cursors = HashMap::new();
+    t.connect(None, "a", &mut cursors).await.unwrap();
+    t.connect(None, "a", &mut cursors).await.unwrap();
+    assert_eq!(W.with(|w| w.borrow().opens), 1);
+    cursors.insert("main".into(), Cursor::default());
+    let proxy = Url::parse("http://127.0.0.1:1080").unwrap();
+    t.connect(Some(&proxy), "a", &mut cursors).await.unwrap();
+    assert!(cursors.is_empty());
+    t.connect(Some(&proxy), "a renewed", &mut cursors)
+      .await
+      .unwrap();
+    assert_eq!(W.with(|w| w.borrow().opens), 3);
+    t.opened = Some(Instant::now() - Duration::from_secs(181));
+    t.connect(Some(&proxy), "a renewed", &mut cursors)
+      .await
+      .unwrap();
+    assert_eq!(W.with(|w| w.borrow().opens), 4);
   }
   #[tokio::test]
   async fn existing_global_blocks_scoped_arming() {

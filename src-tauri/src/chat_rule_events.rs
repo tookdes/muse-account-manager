@@ -3,6 +3,7 @@
 use crate::chat_rules::{valid_host, valid_id};
 use serde_json::Value as V;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Session {
@@ -14,11 +15,16 @@ fn inner(v: &V) -> Result<&V, String> {
   if v.get("ok").and_then(V::as_bool) == Some(false) {
     return Err("Muse 返回失败".into());
   }
-  let r = v.get("result").unwrap_or(v);
+  let r = present(v, "result").unwrap_or(v);
   if r.get("ok").and_then(V::as_bool) == Some(false) {
     return Err("Muse 返回失败".into());
   }
-  Ok(r.get("data").unwrap_or(r))
+  Ok(present(r, "data").unwrap_or(r))
+}
+// Wire aliases may be present with an explicit null. Null supplies no evidence;
+// every non-null value must still be checked by the caller.
+fn present<'a>(v: &'a V, k: &str) -> Option<&'a V> {
+  v.get(k).filter(|x| !x.is_null())
 }
 fn strf<'a>(v: &'a V, k: &str) -> Option<&'a str> {
   v.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -71,7 +77,7 @@ pub fn sessions(v: &V) -> Result<Vec<Session>, String> {
   });
   Ok(result)
 }
-fn own_fields<'a>(obj: &'a V) -> impl Iterator<Item = &'a str> {
+fn own_fields<'a>(obj: &'a V) -> impl Iterator<Item = &'a V> {
   [
     "session_id",
     "sessionId",
@@ -79,7 +85,7 @@ fn own_fields<'a>(obj: &'a V) -> impl Iterator<Item = &'a str> {
     "conversationId",
   ]
   .into_iter()
-  .filter_map(move |k| strf(obj, k))
+  .filter_map(move |k| present(obj, k))
 }
 /// The caller specifically queried /chat/history?session_id=… . Reject contradicted ownership.
 /// For the account-wide approvals endpoint we instead require positive ownership below.
@@ -100,7 +106,7 @@ fn same_session(row: &V, sid: &str) -> bool {
       "conversationId",
     ]
     .into_iter()
-    .all(|k| obj.get(k).is_none_or(|v| v.as_str() == Some(sid)))
+    .all(|k| present(obj, k).is_none_or(|v| v.as_str() == Some(sid)))
   })
 }
 #[derive(Debug, Clone)]
@@ -124,10 +130,9 @@ pub fn history(v: &V, sid: &str) -> Result<(i64, Vec<Event>), String> {
   {
     return Err("历史会话标识不符".into());
   }
-  let arr = r
-    .get("chat_events")
-    .or_else(|| r.get("messages"))
-    .or_else(|| r.get("items"))
+  let arr = present(r, "chat_events")
+    .or_else(|| present(r, "messages"))
+    .or_else(|| present(r, "items"))
     .unwrap_or(r)
     .as_array()
     .ok_or("未识别会话历史")?;
@@ -141,7 +146,7 @@ pub fn history(v: &V, sid: &str) -> Result<(i64, Vec<Event>), String> {
       continue;
     }
     high = high.max(seq);
-    let payload = row.get("payload").unwrap_or(row);
+    let payload = present(row, "payload").unwrap_or(row);
     let f = |k: &str| strf(row, k).or_else(|| strf(payload, k));
     if ["stream_lane", "transcript_surface"]
       .iter()
@@ -159,7 +164,7 @@ pub fn history(v: &V, sid: &str) -> Result<(i64, Vec<Event>), String> {
     };
     let statuses: Vec<_> = [row, payload]
       .into_iter()
-      .filter_map(|o| o.get("status"))
+      .filter_map(|o| present(o, "status"))
       .collect();
     // A real assistant message_id and positively terminal state are required. Keep a
     // new incomplete frame as a barrier, never as a trigger or credential-bearing action.
@@ -181,7 +186,7 @@ pub fn history(v: &V, sid: &str) -> Result<(i64, Vec<Event>), String> {
       });
     let mids: Vec<_> = [row, payload]
       .into_iter()
-      .filter_map(|o| o.get("message_id"))
+      .filter_map(|o| present(o, "message_id"))
       .collect();
     let canonical = mids
       .first()
@@ -222,7 +227,7 @@ pub fn history(v: &V, sid: &str) -> Result<(i64, Vec<Event>), String> {
     let complete = terminal && !ids.is_empty();
     let val = ["display_text", "content", "text"]
       .into_iter()
-      .find_map(|k| payload.get(k).or_else(|| row.get(k)));
+      .find_map(|k| present(payload, k).or_else(|| present(row, k)));
     let text = val
       .and_then(|v| {
         v.as_str().map(str::to_string).or_else(|| {
@@ -268,11 +273,37 @@ pub struct Card {
   pub host: String,
   pub revision: i64,
 }
-fn site(raw: &V) -> Option<Card> {
+fn approval_id(raw: &V) -> Option<&str> {
   let a = raw.get("approval").filter(|v| v.is_object()).unwrap_or(raw);
-  let vals = [
-    a,
-    raw,
+  let first = present(a, "approval_id")
+    .or_else(|| present(a, "approvalId"))
+    .or_else(|| present(a, "id"))?
+    .as_str()?;
+  let ids = [a, raw].into_iter().flat_map(|o| {
+    ["approval_id", "approvalId"]
+      .into_iter()
+      .filter_map(move |k| present(o, k))
+  });
+  if !valid_id(first) || ids.into_iter().any(|v| v.as_str() != Some(first)) {
+    return None;
+  }
+  Some(first)
+}
+fn site(raw: &V) -> Option<Card> {
+  if !raw.is_object() || present(raw, "approval").is_some_and(|v| !v.is_object()) {
+    return None;
+  }
+  let a = present(raw, "approval").unwrap_or(raw);
+  for obj in [a, raw] {
+    if ["metadata", "context", "request", "server_presentation"]
+      .into_iter()
+      .any(|k| present(obj, k).is_some_and(|v| !v.is_object()))
+      || present(obj, "destination").is_some_and(|v| !v.is_object() && !v.is_string())
+    {
+      return None;
+    }
+  }
+  let nested = [
     a.get("metadata").unwrap_or(&V::Null),
     a.get("context").unwrap_or(&V::Null),
     a.get("destination")
@@ -284,21 +315,61 @@ fn site(raw: &V) -> Option<Card> {
     raw.get("context").unwrap_or(&V::Null),
     raw.get("metadata").unwrap_or(&V::Null),
     raw
+      .get("destination")
+      .filter(|v| v.is_object())
+      .unwrap_or(&V::Null),
+    raw
       .get("request")
       .filter(|v| v.is_object())
       .unwrap_or(&V::Null),
   ];
-  let state = strf(a, "status").or_else(|| strf(raw, "status"))?;
+  let vals: Vec<&V> = [a, raw].into_iter().chain(nested).collect();
+  let states: Vec<_> = [a, raw]
+    .into_iter()
+    .filter_map(|o| present(o, "status"))
+    .collect();
+  let state = states.first()?.as_str()?;
   if !matches!(state, "pending" | "requested" | "waiting")
-    || strf(raw, "status").is_some_and(|s| s != state)
+    || states.iter().any(|s| s.as_str() != Some(state))
   {
     return None;
   }
-  let typ = strf(a, "approval_type").or_else(|| strf(a, "type"))?;
-  if !matches!(typ, "egress" | "egress_approval" | "network_egress") {
+  let egress = |s: &str| matches!(s, "egress" | "egress_approval" | "network_egress");
+  let wrapper = |s: &str| {
+    matches!(
+      s,
+      "approval" | "permission" | "approval_request" | "permission_request"
+    )
+  };
+  // Only the real approval object supplies type authority. Wrapper / destination
+  // / request types describe their own objects, not the action being approved.
+  let typ = present(a, "approval_type")
+    .or_else(|| present(a, "type"))?
+    .as_str()?;
+  if !egress(typ) {
     return None;
   }
-  for obj in vals {
+  for obj in [a, raw] {
+    if present(obj, "approval_type").is_some_and(|v| !v.as_str().is_some_and(egress))
+      || present(obj, "type").is_some_and(|v| !v.as_str().is_some_and(|s| egress(s) || wrapper(s)))
+    {
+      return None;
+    }
+  }
+  for obj in nested {
+    if present(obj, "approval_type").is_some_and(|v| !v.as_str().is_some_and(egress))
+      || present(obj, "type").is_some_and(|v| {
+        !v.as_str().is_some_and(|s| {
+          egress(s)
+            || wrapper(s)
+            || matches!(s, "domain" | "hostname" | "url" | "http" | "https" | "tls")
+        })
+      })
+    {
+      return None;
+    }
+  }
+  for obj in &vals {
     if [
       "credential_selection_required",
       "credentialSelectionRequired",
@@ -321,26 +392,20 @@ fn site(raw: &V) -> Option<Card> {
       return None;
     }
     for k in ["tool_name", "action_type"] {
-      if strf(obj, k).is_some_and(|s| {
-        !matches!(
-          s,
-          "egress" | "network_egress" | "egress_approval" | "https" | "tls"
-        )
+      if present(obj, k).is_some_and(|v| {
+        !v.as_str().is_some_and(|s| {
+          matches!(
+            s,
+            "egress" | "network_egress" | "egress_approval" | "https" | "tls"
+          )
+        })
       }) {
         return None;
       }
     }
   }
   // Malformed or contradictory structured information is not positive evidence.
-  for obj in vals {
-    for k in ["approval_type", "type"] {
-      if obj.get(k).is_some_and(|t| {
-        !t.as_str()
-          .is_some_and(|s| matches!(s, "egress" | "egress_approval" | "network_egress"))
-      }) {
-        return None;
-      }
-    }
+  for obj in &vals {
     if [
       "purchase",
       "payment_intent",
@@ -367,15 +432,15 @@ fn site(raw: &V) -> Option<Card> {
     .flat_map(|o| {
       ["method", "http_method"]
         .into_iter()
-        .filter_map(move |k| o.get(k))
+        .filter_map(move |k| present(o, k))
     })
     .collect();
   let method = methods.first()?.as_str()?;
   if !matches!(method, "GET" | "HEAD") || methods.iter().any(|v| v.as_str() != Some(method)) {
     return None;
   }
-  let owners: Vec<_> = vals.into_iter().flat_map(own_fields).collect();
-  let sid = *owners.first()?;
+  let owners: Vec<_> = vals.iter().copied().flat_map(own_fields).collect();
+  let sid = owners.first()?.as_str()?;
   // Only direct ownership is affirmative. A conflicting parent/root is ambiguous for
   // authorization and must stay manual even though it may be legitimate hierarchy.
   let others = vals.iter().flat_map(|o| {
@@ -386,16 +451,17 @@ fn site(raw: &V) -> Option<Card> {
       "parentSessionId",
     ]
     .into_iter()
-    .filter_map(move |k| o.get(k))
+    .filter_map(move |k| present(o, k))
   });
   if !valid_id(sid)
-    || owners.iter().any(|s| *s != sid)
+    || owners.iter().any(|s| s.as_str() != Some(sid))
     || others.into_iter().any(|v| v.as_str() != Some(sid))
   {
     return None;
   }
   let hosts: Vec<_> = vals
-    .into_iter()
+    .iter()
+    .copied()
     .flat_map(|o| {
       [
         "destination_domain",
@@ -405,11 +471,22 @@ fn site(raw: &V) -> Option<Card> {
         "destination",
       ]
       .into_iter()
-      .filter_map(move |k| o.get(k))
+      .filter_map(move |k| present(o, k))
     })
     .map(|v| {
-      let raw = v.as_str().or_else(|| strf(v, "host"))?.to_ascii_lowercase();
-      if valid_host(&raw) {
+      let inner = ["host", "hostname", "domain", "destination_domain"]
+        .into_iter()
+        .filter_map(|k| present(v, k))
+        .collect::<Vec<_>>();
+      let raw = v
+        .as_str()
+        .or_else(|| inner.first().and_then(|x| x.as_str()))?
+        .to_ascii_lowercase();
+      if valid_host(&raw)
+        && inner
+          .iter()
+          .all(|x| x.as_str().is_some_and(|h| h.eq_ignore_ascii_case(&raw)))
+      {
         Some(raw)
       } else {
         None
@@ -420,7 +497,7 @@ fn site(raw: &V) -> Option<Card> {
   if hosts.iter().any(|h| h != host) {
     return None;
   }
-  let urls: Vec<_> = vals.into_iter().filter_map(|o| o.get("url")).collect();
+  let urls: Vec<_> = vals.iter().filter_map(|o| present(o, "url")).collect();
   let first = urls.first()?.as_str()?;
   for u in urls {
     if u.as_str() != Some(first) {
@@ -436,39 +513,68 @@ fn site(raw: &V) -> Option<Card> {
       return None;
     }
   }
-  let opts = a
-    .get("decision_options")
-    .or_else(|| a.pointer("/server_presentation/decision_options"))
-    .or_else(|| a.get("allowed_decisions"))?
-    .as_array()?;
-  if !opts
-    .iter()
-    .any(|o| o.as_str().or_else(|| strf(o, "kind")) == Some("allow_once"))
-  {
-    return None;
+  fn options(v: &V) -> impl Iterator<Item = &V> {
+    [
+      present(v, "decision_options"),
+      v.pointer("/server_presentation/decision_options")
+        .filter(|x| !x.is_null()),
+      present(v, "allowed_decisions"),
+    ]
+    .into_iter()
+    .flatten()
   }
-  let id = strf(a, "approval_id").or_else(|| strf(a, "id"))?;
-  if !valid_id(id)
-    || [a, raw]
+  fn allows_once(v: &V) -> bool {
+    let Some(arr) = v.as_array() else {
+      return false;
+    };
+    let mut once = false;
+    for opt in arr.iter().filter(|x| !x.is_null()) {
+      let code = if let Some(s) = opt.as_str() {
+        s
+      } else if opt.is_object() {
+        let keys = ["kind", "decision", "value"]
+          .into_iter()
+          .filter_map(|k| present(opt, k))
+          .collect::<Vec<_>>();
+        let Some(s) = keys.first().and_then(|v| v.as_str()) else {
+          return false;
+        };
+        if keys.iter().any(|v| v.as_str() != Some(s)) {
+          return false;
+        }
+        s
+      } else {
+        return false;
+      };
+      if code.trim().is_empty() {
+        return false;
+      }
+      once |= code == "allow_once";
+    }
+    once
+  }
+  // The primary approval must explicitly allow once; declarations on a
+  // wrapper cannot substitute and may only corroborate it.
+  let primary_options = options(a).collect::<Vec<_>>();
+  if primary_options.is_empty()
+    || primary_options
       .into_iter()
-      .filter_map(|x| x.get("approval_id"))
-      .any(|v| v.as_str() != Some(id))
+      .chain(options(raw))
+      .any(|v| !allows_once(v))
   {
     return None;
   }
-  let revision = a
-    .get("message_revision")
-    .or_else(|| a.get("expected_message_revision"))?
-    .as_i64()?;
-  if [a, raw]
+  let id = approval_id(raw)?;
+  let revisions = [a, raw]
     .into_iter()
     .flat_map(|o| {
       ["message_revision", "expected_message_revision"]
         .into_iter()
-        .filter_map(move |k| o.get(k))
+        .filter_map(move |k| present(o, k))
     })
-    .any(|v| v.as_i64() != Some(revision))
-  {
+    .collect::<Vec<_>>();
+  let revision = revisions.first()?.as_i64()?;
+  if revisions.iter().any(|v| v.as_i64() != Some(revision)) {
     return None;
   }
   (revision >= 0).then(|| Card {
@@ -486,7 +592,7 @@ pub fn cards(v: &V) -> Result<Snapshot, String> {
   let r = inner(v)?;
   let arr = ["pending_approvals", "pending", "approvals", "items"]
     .into_iter()
-    .find_map(|k| r.get(k))
+    .find_map(|k| present(r, k))
     .unwrap_or(r)
     .as_array()
     .ok_or("未识别审批列表")?;
@@ -494,11 +600,20 @@ pub fn cards(v: &V) -> Result<Snapshot, String> {
   let mut duplicates = HashSet::new();
   let mut seen = HashSet::new();
   for raw in arr {
+    // Even an ambiguous card's plausible IDs are remembered. A later
+    // representation must not transform a preexisting card into a new request.
     let a = raw.get("approval").filter(|v| v.is_object()).unwrap_or(raw);
-    if let Some(id) = strf(a, "approval_id")
-      .or_else(|| strf(a, "id"))
-      .filter(|s| valid_id(s))
-    {
+    let candidates: HashSet<_> = [a, raw]
+      .into_iter()
+      .flat_map(|o| {
+        ["approval_id", "approvalId"]
+          .into_iter()
+          .filter_map(move |k| strf(o, k))
+      })
+      .chain(strf(a, "id"))
+      .filter(|id| valid_id(id))
+      .collect();
+    for id in candidates {
       if !seen.insert(id.to_string()) {
         duplicates.insert(id.to_string());
       }
@@ -519,13 +634,65 @@ pub fn cards(v: &V) -> Result<Snapshot, String> {
 pub struct Cursor {
   pub seq: Option<i64>,
   pending: Option<(i64, String)>,
-  pub card_ids: Option<HashSet<String>>,
+  anchor: Option<(i64, String)>,
+  gap_since: Option<Instant>,
+  last_history: Option<Instant>,
+  card_ids: Option<HashSet<String>>,
+  card_gap: bool,
 }
 impl Cursor {
+  pub fn history_failed(&mut self) {
+    self
+      .gap_since
+      .get_or_insert_with(|| self.last_history.unwrap_or_else(Instant::now));
+  }
+  pub fn cards_failed(&mut self) {
+    // No sequence to prove continuity. Re-baseline on the next snapshot but
+    // retain all IDs observed previously, including temporarily absent cards.
+    self.card_gap = true;
+  }
+  pub fn disconnected(&mut self) {
+    self.history_failed();
+    self.cards_failed();
+  }
+  pub fn rebaseline(&mut self) {
+    self.seq = None;
+    self.pending = None;
+    self.anchor = None;
+    self.gap_since = None;
+    self.last_history = None;
+    self.cards_failed();
+  }
   pub fn advance(&mut self, max: i64, rows: Vec<Event>) -> Vec<Event> {
+    let key = |e: &Event| e.ids.first().map(|id| (e.seq, id.clone()));
+    if self
+      .last_history
+      .is_some_and(|t| t.elapsed() > Duration::from_secs(90))
+    {
+      self.rebaseline();
+    }
+    if let Some(since) = self.gap_since.take() {
+      let continuity = since.elapsed() <= Duration::from_secs(90)
+        && self.seq.is_some_and(|old| {
+          old > 0
+            && max >= old
+            && max - old <= 64
+            && (old..=max).all(|seq| rows.iter().any(|e| e.seq == seq))
+        })
+        && self
+          .anchor
+          .as_ref()
+          .is_some_and(|old| rows.iter().any(|e| key(e).as_ref() == Some(old)));
+      if !continuity {
+        self.seq = None;
+        self.pending = None;
+      }
+    }
     if self.seq.is_some_and(|n| max < n) {
       return vec![];
     }
+    self.last_history = Some(Instant::now());
+    self.anchor = rows.iter().find(|e| e.seq == max).and_then(key);
     let Some(old) = self.seq.replace(max) else {
       self.pending = None;
       return vec![];
@@ -544,10 +711,15 @@ impl Cursor {
     out
   }
   pub fn new_cards(&mut self, snap: &Snapshot, sid: &str) -> Vec<Card> {
+    let recovering = std::mem::take(&mut self.card_gap);
     let Some(seen) = &mut self.card_ids else {
       self.card_ids = Some(snap.seen.clone());
       return vec![];
     };
+    if recovering {
+      seen.extend(snap.seen.iter().cloned());
+      return vec![];
+    }
     let res = snap
       .eligible
       .values()

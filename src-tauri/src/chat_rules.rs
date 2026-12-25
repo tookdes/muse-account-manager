@@ -172,6 +172,15 @@ pub fn human(
   }
   Ok(())
 }
+/// Read-only status used by the rules UI; never exposes a reply's fingerprint.
+pub fn fenced(db: &Connection, account: &str, sid: &str) -> Result<bool, String> {
+  db.query_row(
+    "SELECT EXISTS(SELECT 1 FROM fences WHERE account=? AND sid=?)",
+    params![account, sid],
+    |r| r.get::<_, bool>(0),
+  )
+  .map_err(|e| e.to_string())
+}
 /// Commit before dispatch. Ambiguous network results deliberately never retransmit.
 pub fn claim(
   db: &mut Connection,

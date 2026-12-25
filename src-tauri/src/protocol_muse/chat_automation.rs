@@ -14,12 +14,23 @@ impl Client {
       _ => Err("无法连接该账号的 Muse 协议通道".into()),
     }
   }
+  // This client polls history instead of subscribing to streaming content.
+  // unary_json may have buffered frames of an earlier /chat/stream while
+  // awaiting the current response. They are not a source of rule events and
+  // must not accumulate on a reused connection.
+  fn discard_unneeded_stream_state(&mut self) {
+    self.0.queued_sub_lines.clear();
+    self.0.stream_line_bufs.clear();
+    self.0.ended_stream_ids.clear();
+    self.0.stream_errors.clear();
+  }
   async fn get(&mut self, service: u64, path: &str) -> Result<Value, String> {
-    let (status, json) = self
+    let result = self
       .0
       .unary_json(service, "GET", path, &[], Duration::from_secs(10))
-      .await
-      .map_err(|_| "协议读取失败")?;
+      .await;
+    self.discard_unneeded_stream_state();
+    let (status, json) = result.map_err(|_| "协议读取失败")?;
     if !(200..300).contains(&status) {
       return Err(format!("Muse 返回 HTTP {status}"));
     }
@@ -37,7 +48,7 @@ impl Client {
   }
   pub async fn approve(&mut self, c: &Card) -> Result<(), String> {
     // Do not use the legacy helper which retries conflict by dropping the revision.
-    let (st, val) = self
+    let result = self
       .0
       .decide_approval_wire(
         &c.id,
@@ -46,8 +57,9 @@ impl Client {
         None,
         Duration::from_secs(8),
       )
-      .await
-      .map_err(|_| "审批结果不确定，不会重试")?;
+      .await;
+    self.discard_unneeded_stream_state();
+    let (st, val) = result.map_err(|_| "审批结果不确定，不会重试")?;
     if !(200..300).contains(&st) || unwrap_muse_api_result(&val).is_err() {
       return Err(format!("审批未确认（HTTP {st}），请手动检查"));
     }

@@ -12,6 +12,62 @@ pub struct View {
   pub status: HashMap<String, String>,
 }
 
+// One transport per account worker; cookies and proxy identity are hashed for
+// comparison only. No credentials are added to the settings or rule database.
+#[derive(Default)]
+struct RuleTransport {
+  client: Option<Client>,
+  binding: Option<String>,
+  opened: Option<Instant>,
+}
+impl RuleTransport {
+  fn drop_client(&mut self) {
+    self.client = None;
+    self.opened = None;
+  }
+  fn disconnected(&mut self, cur: &mut HashMap<String, Cursor>) {
+    self.drop_client();
+    for cursor in cur.values_mut() {
+      cursor.disconnected();
+    }
+  }
+  async fn connect(
+    &mut self,
+    proxy: Option<&Url>,
+    cookie: &str,
+    cur: &mut HashMap<String, Cursor>,
+  ) -> Result<&mut Client, String> {
+    let binding = chat_rules::fingerprint(&format!(
+      "{}:{}|{}",
+      cookie.len(),
+      cookie,
+      proxy.map(Url::as_str).unwrap_or("")
+    ));
+    if self.binding.as_ref() != Some(&binding) {
+      // A changed account credential or route may point at a different backend.
+      // Never continue an old cursor through that identity change.
+      cur.clear();
+      self.disconnected(cur);
+      self.binding = Some(binding);
+    }
+    if self
+      .opened
+      .is_some_and(|t| t.elapsed() >= Duration::from_secs(180))
+    {
+      // Planned socket rotation is not a failed history/card read. The next
+      // snapshot remains a normal poll unless the open itself fails or stalls.
+      self.drop_client();
+    }
+    if self.client.is_none() {
+      self.client = Some(Client::open(proxy, cookie).await?);
+      self.opened = Some(Instant::now());
+    }
+    self
+      .client
+      .as_mut()
+      .ok_or_else(|| "Muse 协议尚未连接".into())
+  }
+}
 impl SessionManager {
   async fn rule_key(&self, account: &str) -> Result<(AccountKey, Option<Url>), String> {
     let l = self.inner.lock().await;
@@ -129,18 +185,33 @@ impl SessionManager {
     c: &Config,
     account: &str,
     cur: &mut HashMap<String, Cursor>,
+    transport: &mut RuleTransport,
   ) -> Result<String, String> {
     let (key, proxy) = self.rule_key(account).await?;
     let cookie = self
       .read_protocol_cookie_header_no_spawn(app, &key)
       .await
       .map_err(|_| "登录状态不可用，请先打开一次账号")?;
-    let mut client = Client::open(proxy.as_ref(), &cookie).await?;
+    let connect_started = Instant::now();
+    let client = transport.connect(proxy.as_ref(), &cookie, cur).await?;
+    if connect_started.elapsed() > Duration::from_secs(90) {
+      for cursor in cur.values_mut() {
+        cursor.rebaseline();
+      }
+    }
     // Re-check concrete IDs on this authenticated account. Some servers fall back
     // to their main room for an unknown/deleted SID; never dispatch into that fallback.
-    let listed: BTreeSet<String> = client.sessions().await?.into_iter().map(|s| s.id).collect();
+    let listed: BTreeSet<String> = match client.sessions().await {
+      Ok(rows) => rows.into_iter().map(|s| s.id).collect(),
+      Err(e) => {
+        transport.disconnected(cur);
+        return Err(e);
+      }
+    };
     let mut count = 0u32;
     let mut missed = 0u32;
+    let mut waiting = 0u32;
+    let mut transport_failed = false;
     let ids: BTreeSet<&String> = c
       .rules
       .iter()
@@ -156,8 +227,9 @@ impl SessionManager {
         Ok(v) => Some(v),
         Err(_) => {
           missed += 1;
+          transport_failed = true;
           for cur in cur.values_mut() {
-            cur.card_ids = None;
+            cur.cards_failed();
           }
           None
         }
@@ -216,13 +288,19 @@ impl SessionManager {
               if client.reply(sid, &node, &text).await.is_ok() {
                 count += 1
               } else {
+                transport_failed = true;
                 missed += 1;
               }
             }
           }
         } else {
-          cursor.seq = None;
+          cursor.history_failed();
+          transport_failed = true;
           missed += 1;
+        }
+        let dir = self.app_data_dir().await;
+        if chat_rules::fenced(&chat_rules::db(&dir)?, account, sid)? {
+          waiting += 1;
         }
       }
       if let Some(all) = &approvals {
@@ -238,19 +316,31 @@ impl SessionManager {
             if client.approve(&card).await.is_ok() {
               count += 1
             } else {
+              transport_failed = true;
               missed += 1;
             }
           }
         }
       }
     }
-    Ok(if missed > 0 {
-      format!("本轮成功 {count} 项，{missed} 项读取或提交未确认；请手动查看")
+    if transport_failed {
+      // Successful per-channel snapshots are still valid even if a different
+      // selected chat failed. Reopen next poll without erasing their baselines.
+      transport.drop_client();
+    }
+    let mut status = if missed > 0 {
+      format!("本轮已提交 {count} 项，{missed} 项读取或提交未确认；请手动查看")
     } else if count == 0 {
       "监听中".to_string()
     } else {
-      format!("本轮已执行 {count} 项")
-    })
+      format!("本轮已提交 {count} 项")
+    };
+    if waiting > 0 {
+      status.push_str(&format!(
+        "；{waiting} 个聊天等待新的人工消息后才能再次自动回复"
+      ));
+    }
+    Ok(status)
   }
   pub(super) fn start_chat_rules(self: &Arc<Self>, app: AppHandle) {
     let mgr = Arc::clone(self);
@@ -277,17 +367,26 @@ impl SessionManager {
             tokio::spawn(async move {
               let mut version = None;
               let mut cursors = HashMap::new();
+              let mut transport = RuleTransport::default();
               let mut last = Instant::now();
               loop {
                 let config = m.inner.lock().await.chat_rule_config.clone();
                 if !config.rules.iter().any(|r| r.enabled && r.account == id) {
                   break;
                 }
-                if version != Some(config.version) || last.elapsed() > Duration::from_secs(90) {
+                if version != Some(config.version) {
                   cursors.clear();
+                  transport = RuleTransport::default();
                   version = Some(config.version)
+                } else if last.elapsed() > Duration::from_secs(90) {
+                  transport.disconnected(&mut cursors);
+                  for cursor in cursors.values_mut() {
+                    cursor.rebaseline();
+                  }
                 }
-                let res = m.rule_poll(&a, &config, &id, &mut cursors).await;
+                let res = m
+                  .rule_poll(&a, &config, &id, &mut cursors, &mut transport)
+                  .await;
                 let failed = res.is_err();
                 let status = res.unwrap_or_else(|e| e);
                 last = Instant::now();
@@ -298,7 +397,7 @@ impl SessionManager {
                   }
                 }
                 if failed {
-                  cursors.clear();
+                  transport.disconnected(&mut cursors);
                 }
                 tokio::time::sleep(Duration::from_secs(if failed { 30 } else { 8 })).await;
               }

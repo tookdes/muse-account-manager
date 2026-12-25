@@ -293,3 +293,133 @@ fn nested_owners_revision_and_id_must_agree() {
     assert!(card_snapshot(vec![w.clone()]).eligible.is_empty(), "{w}");
   }
 }
+
+#[test]
+fn null_aliases_are_absent_not_authority_or_conflict() {
+  let mut h = row(1, "actual-id", "assistant", "A");
+  h["session_id"] = Value::Null;
+  h["message_id"] = Value::Null;
+  h["status"] = Value::Null;
+  h["payload"]["session_id"] = json!("s");
+  h["payload"]["display_text"] = Value::Null;
+  h["payload"]["content"] = json!("A content");
+  let (_, rs) = history(&json!({"chat_events":null,"messages":[h.clone()]}), "s").unwrap();
+  assert!(rs[0].complete);
+  assert_eq!(rs[0].ids, vec!["actual-id"]);
+  assert_eq!(rs[0].text, "A content");
+  h["status"] = json!(true);
+  assert!(!history(&json!([h.clone()]), "s").unwrap().1[0].complete);
+  h["status"] = Value::Null;
+  h["session_id"] = json!(true);
+  assert!(history(&json!([h]), "s").is_err());
+
+  let mut c = cap();
+  c["approval_id"] = Value::Null;
+  c["approvalId"] = json!("p");
+  c["sessionId"] = Value::Null;
+  c["parent_session_id"] = Value::Null;
+  c["destination_domain"] = Value::Null;
+  c["http_method"] = Value::Null;
+  c["message_revision"] = Value::Null;
+  c["expected_message_revision"] = json!(3);
+  c["decision_options"] = Value::Null;
+  c["allowed_decisions"] = json!(["allow_once"]);
+  c["metadata"] = json!({"session_id":null,"type":"domain"});
+  c["destination"] = json!({"type":"domain","hostname":"store.example"});
+  c["request"] = json!({"type":"http","method":"GET","url":"https://store.example/item"});
+  let wrapper = json!({"approval":c.clone(),"type":"approval","status":null,"approval_id":null});
+  assert_eq!(card_snapshot(vec![wrapper.clone()]).eligible.len(), 1);
+  for (key, val) in [
+    ("method", json!(true)),
+    ("session_id", json!(true)),
+    ("approval_type", json!(true)),
+    ("allowed_decisions", json!(true)),
+    ("url", json!("https://other.example")),
+    ("expected_message_revision", json!(true)),
+  ] {
+    let mut wrong = c.clone();
+    wrong[key] = val;
+    assert!(card_snapshot(vec![wrong]).eligible.is_empty(), "{key}");
+  }
+  for (k, v) in [
+    ("request", json!("POST")),
+    ("approval", json!(42)),
+    ("metadata", json!(true)),
+    ("server_presentation", json!("bad")),
+  ] {
+    let mut q = cap();
+    q[k] = v;
+    assert!(card_snapshot(vec![q]).eligible.is_empty(), "{k}");
+  }
+  let mut contradictory = wrapper.clone();
+  contradictory["allowed_decisions"] = json!(["deny"]);
+  assert!(card_snapshot(vec![contradictory]).eligible.is_empty());
+  let mut bad_opt = cap();
+  bad_opt["decision_options"] = json!([{"kind": "allow_once","decision":"deny"}]);
+  assert!(card_snapshot(vec![bad_opt]).eligible.is_empty());
+  let mut no_type = c.clone();
+  no_type["approval_type"] = Value::Null;
+  assert!(
+    card_snapshot(vec![json!({"approval":no_type,"type":"egress"})])
+      .eligible
+      .is_empty(),
+    "wrapper alone doesn't authorize"
+  );
+  let mut bad = wrapper;
+  bad["approval"]["metadata"]["type"] = json!("checkout");
+  assert!(card_snapshot(vec![bad]).eligible.is_empty());
+}
+
+#[test]
+fn recovery_requires_prior_anchor_and_preserves_seen_cards() {
+  let baseline = row(10, "anchor", "assistant", "old");
+  let next = row(11, "new", "assistant", "A");
+  let mut c = Cursor::default();
+  let (h, r) = history(&json!([baseline.clone()]), "s").unwrap();
+  c.advance(h, r);
+  c.history_failed();
+  let (h, r) = history(&json!([baseline.clone(), next.clone()]), "s").unwrap();
+  assert_eq!(c.advance(h, r)[0].text, "A");
+  c.history_failed();
+  let (h, r) = history(&json!([row(100, "long-gap", "assistant", "A")]), "s").unwrap();
+  assert!(
+    c.advance(h, r).is_empty(),
+    "history window no longer contains the old anchor"
+  );
+  let (h, r) = history(&json!([row(101, "after-gap", "assistant", "A")]), "s").unwrap();
+  assert_eq!(c.advance(h, r).len(), 1);
+  c.history_failed();
+  let (h, r) = history(
+    &json!([
+      row(101, "different-id", "assistant", "old"),
+      row(102, "wrong-new", "assistant", "A")
+    ]),
+    "s",
+  )
+  .unwrap();
+  assert!(
+    c.advance(h, r).is_empty(),
+    "same sequence but wrong identity is not continuity"
+  );
+  c.history_failed();
+  let (h, r) = history(
+    &json!([
+      row(102, "wrong-new", "assistant", "A"),
+      row(104, "missing-seq", "assistant", "A")
+    ]),
+    "s",
+  )
+  .unwrap();
+  assert!(
+    c.advance(h, r).is_empty(),
+    "old anchor alone is insufficient when history has an unexplained sequence gap"
+  );
+  let old = card_snapshot(vec![cap()]);
+  c.new_cards(&old, "side1");
+  c.cards_failed();
+  assert!(c.new_cards(&card_snapshot(vec![]), "side1").is_empty());
+  assert!(
+    c.new_cards(&old, "side1").is_empty(),
+    "temporarily absent old card remains seen"
+  );
+}

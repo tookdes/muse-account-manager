@@ -9,7 +9,13 @@ enum ProtocolOutcome<T> {
   Ok(T),
   Other,
 }
-struct MuseNoiseConn;
+#[derive(Default)]
+struct MuseNoiseConn {
+  queued_sub_lines: Vec<String>,
+  stream_line_bufs: Vec<String>,
+  ended_stream_ids: Vec<u64>,
+  stream_errors: Vec<String>,
+}
 enum MuseStreamEvent {
   Response { stream_id: u64, status: u64 },
   Reset { stream_id: u64 },
@@ -26,7 +32,7 @@ async fn connect_muse_noise(
   _: Option<&url::Url>,
   _: &str,
 ) -> ProtocolOutcome<MuseNoiseConn> {
-  ProtocolOutcome::Ok(MuseNoiseConn)
+  ProtocolOutcome::Ok(MuseNoiseConn::default())
 }
 fn muse_history_path_with_limit(s: Option<&str>, l: usize) -> String {
   format!("/chat/history?limit={l}&session_id={}", s.unwrap())

@@ -44,7 +44,7 @@ export class RuleEditor{
       [...this.sids].filter(s=>!names.has(s)).map(s=>'<label><input type="checkbox" data-mr-sid="'+esc(s)+'" checked/> 未列出的已选会话：'+esc(s)+'</label>').join("")+
       (!this.rows.length?'<small>'+(this.loading?"正在读取会话…":"未读到会话，不会默认选择主聊天。")+'</small>':'')+'</div>'+
       '<label>动作 <select id="mr-kind"><option value="reply">关键词回复</option><option value="site" '+(this.kind==="site"?"selected":"")+'>指定站点 · 仅允许本次访问</option></select></label>'+
-      (this.kind==="reply"?'<label>消息包含 <input id="mr-needle" value="'+esc(this.needle)+'" maxlength="512"/></label><label>原样回复 <textarea id="mr-text" rows="2">'+esc(this.text)+'</textarea></label><small>区分大小写。多条命中按列表顺序取第一条；自动回复引起的后续消息不会循环触发。</small>':
+      (this.kind==="reply"?'<label>消息包含 <input id="mr-needle" value="'+esc(this.needle)+'" maxlength="512"/></label><label>原样回复 <textarea id="mr-text" rows="2">'+esc(this.text)+'</textarea></label><small>区分大小写。多条命中按列表顺序取第一条；每个聊天自动回复一次后，需收到新的人工消息才能再次触发，避免循环。</small>':
       '<label>准确域名 <input id="mr-host" placeholder="shop.example.com" value="'+esc(this.host)+'"/></label><small>只允许此域名明确的 HTTPS GET/HEAD 单次访问，不是下单或支付授权。未识别的卡片、凭据请求和购买确认仍手动处理。</small>')+
       '<label><input type="checkbox" id="mr-enabled"'+checked(this.enabled)+'/> 启用这条规则</label></fieldset>'+
       '<p role="status">'+esc(this.message)+'</p></div><div class="modal-actions">'+button("modal-cancel-btn","返回",this.saving)+(this.editId?button("mr-clear","取消编辑",this.saving):'')+button("mr-save","保存此规则",disabled||!this.account)+'</div></div>';
