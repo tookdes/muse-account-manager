@@ -3392,6 +3392,9 @@ impl SessionManager {
 
     let (snap, warm_labels, suspended_labels, should_trigger_prewarm) = {
       let mut locked = self.inner.lock().await;
+      if next_auto_approve && (locked.chat_rule_config.enabled() || locked.chat_rules_error.is_some()) {
+        return Err("请先停用会话规则，再启用旧版全局自动审批".into());
+      }
       let previous = locked.store.settings.clone();
       let next_prevent_sleep = prevent_sleep.unwrap_or(previous.prevent_sleep);
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
@@ -3484,6 +3487,7 @@ impl SessionManager {
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.prevent_sleep = next_prevent_sleep;
       locked.store.settings.global_shortcut = shortcut;
+      locked.legacy_approval_used_this_run |= next_auto_approve;
       locked.store.settings.auto_approve = next_auto_approve;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.max_warm_desktop_views = next_max_warm;

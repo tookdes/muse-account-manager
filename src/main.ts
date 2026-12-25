@@ -189,9 +189,12 @@ async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
 
 const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.6 8.6 0 0 1 2.4 6A8.6 8.6 0 0 1 8 14a8.6 8.6 0 0 1-2.4-6A8.6 8.6 0 0 1 8 2z"/></svg>`;
 
+import { RuleEditor } from './museChatRules';
+
 type SettingsTab = "general" | "automation" | "notifications" | "integrations" | "network";
 
 type ModalMode =
+  | { kind: "muse-rules"; editor: RuleEditor }
   | { kind: "none" }
   | ({ kind: "add"; providerId: ProviderId } & AccountDraft)
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
@@ -5486,6 +5489,7 @@ function formatGroupPickerHint(
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") return "";
+  if (modal.kind === "muse-rules") return `<div class="${modalOverlayClass()}" role="dialog" aria-label="会话规则" aria-modal="true">${modal.editor.html()}</div>`;
   if (modal.kind === "sync") {
     const busyAny = Boolean(
       modal.lanShareBusy ||
@@ -6028,6 +6032,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
     const automationTabHtml = `
+      <div class="setting-row"><span class="setting-label">按账号与聊天自动回复 / 单次站点授权</span><button class="btn" type="button" id="open-muse-chat-rules">管理会话规则</button></div>
+      <div class="modal-hint">会话规则与下方旧版全局自动审批互斥，请勿同时启用。</div>
       <label class="setting-row" for="modal-auto-approve-checkbox">
         <span class="setting-label">${isMobile ? t("自动审批权限请求（协议模式）") : t("自动审批权限请求（前台与后台保活账号）")}</span>
         <input id="modal-auto-approve-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoApprove ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -12117,6 +12123,14 @@ function bindGroupMessageRegionEvents(
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
+  if (modal.kind==="muse-rules") modal.editor.bind();
+  document.getElementById("open-muse-chat-rules")?.addEventListener("click",async()=>{
+    if (modal.kind!=="settings") return;
+    const editor: RuleEditor = new RuleEditor(state.accounts,()=>{if(modal.kind==="muse-rules" && modal.editor===editor)render()});
+    modalReturnStack.push(modal);
+    await setModal({kind:"muse-rules",editor},{preserveReturnStack:true});
+    await editor.open();
+  });
   const openSyncModal = async () => {
     if (modal.kind !== "none") return;
     let savedRelay = "";

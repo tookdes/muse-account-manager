@@ -18,6 +18,8 @@ mod protocol_dot;
 mod protocol_gemini;
 mod protocol_hark;
 mod protocol_muse;
+mod chat_rules;
+mod chat_rule_events;
 mod protocol_xiaodou;
 mod providers;
 mod proxy_bridge;
@@ -73,6 +75,22 @@ fn software_render_preference(app: AppHandle, webview: tauri::Webview, enabled: 
   }
   #[cfg(not(windows))]
   { let _ = (app, enabled); Err("仅在 Windows 可用".into()) }
+}
+
+fn rule_manager_only(w: &tauri::Webview)->Result<(),String>{
+  if w.label()=="manager" {Ok(())}else{Err("仅限本地管理页".into())}
+}
+#[tauri::command]
+async fn get_muse_chat_rules(webview:tauri::Webview,mgr:State<'_,Arc<SessionManager>>)->Result<session_manager::chat_automation::View,String>{
+  rule_manager_only(&webview)?;mgr.rule_view().await
+}
+#[tauri::command]
+async fn list_muse_rule_sessions(webview:tauri::Webview,app:AppHandle,mgr:State<'_,Arc<SessionManager>>,account:String)->Result<Vec<chat_rule_events::Session>,String>{
+  rule_manager_only(&webview)?;mgr.rule_sessions(&app,&account).await
+}
+#[tauri::command]
+async fn save_muse_chat_rules(webview:tauri::Webview,mgr:State<'_,Arc<SessionManager>>,rules:Vec<chat_rules::Rule>,version:u64)->Result<session_manager::chat_automation::View,String>{
+  rule_manager_only(&webview)?;mgr.rule_save(rules,version).await
 }
 
 #[tauri::command]
@@ -3829,6 +3847,9 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       software_render_preference,
+      get_muse_chat_rules,
+      list_muse_rule_sessions,
+      save_muse_chat_rules,
       get_manager_state,
       mark_manager_ui_painted,
       select_provider,

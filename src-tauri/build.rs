@@ -1,5 +1,8 @@
 const APP_COMMANDS: &[&str] = &[
   "software_render_preference",
+  "get_muse_chat_rules",
+  "list_muse_rule_sessions",
+  "save_muse_chat_rules",
   "get_manager_state",
   "mark_manager_ui_painted",
   "select_provider",

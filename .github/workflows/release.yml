@@ -36,6 +36,7 @@ jobs:
           workspaces: ./src-tauri -> target
       - run: npm ci
       - run: node --test tests/*.test.mjs
+      - run: cargo test --locked --manifest-path tests/chat-rules-harness/Cargo.toml
       # Use the base config (no externally downloaded optional proxy sidecar).
       - run: npm run tauri -- build --ci --target x86_64-pc-windows-msvc --bundles nsis
       - name: Verify and stage PE installer

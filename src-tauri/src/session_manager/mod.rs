@@ -90,6 +90,7 @@ mod auth_providers;
 mod browser_companion;
 mod cloud_sync;
 mod direct_chat;
+pub(crate) mod chat_automation;
 mod group_chat;
 mod group_execution;
 mod media_cache;
@@ -489,6 +490,10 @@ impl InnerState {
 }
 
 pub(crate) struct InnerState {
+  legacy_approval_used_this_run: bool,
+  chat_rule_config: crate::chat_rules::Config,
+  chat_rules_error: Option<String>,
+  chat_rule_status: HashMap<String,String>,
   storage: AccountStorage,
   pub(crate) app_data_dir: PathBuf,
   pub(crate) store: AccountsStoreFile,
@@ -1173,7 +1178,15 @@ impl SessionManager {
         std::env::consts::ARCH
       ),
     );
+    let (chat_rule_config,chat_rules_error)=match crate::chat_rules::load(&app_data_dir) {
+      Ok(c)=>(c,None), Err(e)=>(crate::chat_rules::Config::default(),Some(format!("会话规则库读取失败：{e}"))),
+    };
     let mut startup_store_dirty = false;
+    if loaded.store.settings.auto_approve && (chat_rule_config.enabled() || chat_rules_error.is_some()) {
+      loaded.store.settings.auto_approve = false;
+      startup_store_dirty = true;
+      loaded.startup_notice=Some("全局自动审批已关闭，避免绕过本机会话规则".into());
+    }
     let prev_device_id = loaded.store.settings.webdav.sync_device_id.clone();
     let _local_device_id = loaded.store.settings.webdav.ensure_device_id();
     if loaded.store.settings.webdav.sync_device_id != prev_device_id {
@@ -1264,6 +1277,8 @@ impl SessionManager {
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
+        legacy_approval_used_this_run:initial_auto_approve,
+        chat_rule_config, chat_rules_error, chat_rule_status: HashMap::new(),
         storage: loaded.storage,
         app_data_dir,
         store: loaded.store,
@@ -1824,6 +1839,7 @@ impl SessionManager {
           let app_g = app.clone();
           let trig_g = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
+            if !mgr_g.auto_approve.load(Ordering::SeqCst){return;}
             if mgr_g
               .resolve_group_approval(&app_g, gid, mid.clone(), decision, None)
               .await
@@ -1840,6 +1856,7 @@ impl SessionManager {
           let app_d = app.clone();
           let trig_d = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
+            if !mgr_d.auto_approve.load(Ordering::SeqCst){return;}
             if mgr_d
               .resolve_direct_approval(&app_d, pid.as_str(), &uuid, &mid, &decision)
               .await
@@ -1887,7 +1904,7 @@ impl SessionManager {
               crate::protocol_muse::poll_and_decide_pending_approvals(
                 proxy_url.as_ref(),
                 &cookie_header,
-                pick_muse_auto_approve_decision,
+                |req| if mgr_item.auto_approve.load(Ordering::SeqCst){pick_muse_auto_approve_decision(req)}else{None},
               ),
             )
             .await
@@ -3150,6 +3167,7 @@ impl SessionManager {
     }
 
     self.start_webview_auto_approve_watcher(app.clone());
+    self.start_chat_rules(app.clone());
     crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;
     {

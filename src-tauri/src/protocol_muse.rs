@@ -1,3 +1,4 @@
+pub(crate) mod chat_automation;
 use crate::protocol_client::{
   build_protocol_http_client, classify_media_kind, evict_protocol_http_client,
   fetch_media_as_data_url, format_reqwest_error, DirectUploadAttachment, ProtocolOutcome,

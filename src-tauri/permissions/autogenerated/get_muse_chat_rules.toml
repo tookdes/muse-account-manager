@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-muse-chat-rules"
+description = "Enables the get_muse_chat_rules command without any pre-configured scope."
+commands.allow = ["get_muse_chat_rules"]
+
+[[permission]]
+identifier = "deny-get-muse-chat-rules"
+description = "Denies the get_muse_chat_rules command without any pre-configured scope."
+commands.deny = ["get_muse_chat_rules"]

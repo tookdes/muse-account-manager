@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-muse-rule-sessions"
+description = "Enables the list_muse_rule_sessions command without any pre-configured scope."
+commands.allow = ["list_muse_rule_sessions"]
+
+[[permission]]
+identifier = "deny-list-muse-rule-sessions"
+description = "Denies the list_muse_rule_sessions command without any pre-configured scope."
+commands.deny = ["list_muse_rule_sessions"]

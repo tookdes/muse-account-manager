@@ -3,6 +3,7 @@ dist
 dist-ssr
 *.local
 .DS_Store
+tests/chat-rules-harness/target
 src-tauri/target
 src-tauri/gen/schemas
 src-tauri/gen/android

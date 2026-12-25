@@ -19,7 +19,9 @@ fixture = r"""
 window.calls = [];
 const platform = "__PLATFORM__";
 const info = {id:"muse",name:"Muse",shortName:"Muse",enabled:true,statusText:"",entryUrl:"",homepageUrl:"",callbackOrigins:[],verifiedMethods:[]};
-const state = {platform, providers:[info], accounts:[], selectedProviderId:"muse",activeAccount:null,
+const account=(uuid,alias)=>({providerId:"muse",uuid,alias,createdAtMs:1,autoAlias:false,authState:"authenticated",quotaText:"",quotaPercent:50,quotaDetail:null,cookieSessionOnly:false,cookieExpiresAtMs:null,avatarUrl:null,proxyUrl:null,timezone:null});
+let chatRules={version:0,rules:[]};
+const state = {platform, providers:[info], accounts:[account("acc-a","Account A"),account("acc-b","Account B")], selectedProviderId:"muse",activeAccount:null,
  switchingAccount:null,warmAccounts:[],lastCommitted:null,pendingCleanup:[],conflicts:[], notice:null,modalActive:false,
  settings:{minimizeToTray:false,globalShortcut:"",autoApprove:false,isolateSameProxyKeepAlive:false,silentSyncIntervalMins:15},
  groupChats:[],cueDirectChats:[],externalAgents:[],proxyPools:[],activeGroupId:null,globalShortcutActive:false,
@@ -30,6 +32,9 @@ window.__TAURI_INTERNALS__ = {
  transformCallback:()=>1, unregisterCallback:()=>{}, convertFileSrc:x=>x,
  invoke: async (cmd,args={})=>{
    window.calls.push([cmd,args]); if(cmd==="get_manager_state") return state;
+   if(cmd==="get_muse_chat_rules")return {config:structuredClone(chatRules),status:{}};
+   if(cmd==="list_muse_rule_sessions")return args.account==="acc-b"?[{id:"main-b",title:"B主聊",primary:true},{id:"side-b",title:"采购测试",primary:false}]:[{id:"main-a",title:"A主聊",primary:true}];
+   if(cmd==="save_muse_chat_rules"){if(args.version!==chatRules.version)throw Error("stale");chatRules={version:args.version+1,rules:structuredClone(args.rules)};return {config:structuredClone(chatRules),status:{}}}
    if(cmd==="software_render_preference") return args.enabled ?? false;
    if(cmd==="get_singbox_executable_path") return sb;
    if(cmd==="pick_singbox_executable_path") return "C:/my tools/sing-box.exe";
@@ -61,6 +66,31 @@ try:
                 page.locator("#save-singbox-path").click()
                 page.wait_for_function("window.calls.some(([c,p])=>c==='set_singbox_executable_path'&&p.path==='C:/my tools/sing-box.exe')")
                 assert not page.locator('[data-settings-tab="integrations"]').count()
+                page.locator('[data-settings-tab="automation"]').click()
+                page.locator("#open-muse-chat-rules").click()
+                page.locator("#mr-account").select_option("acc-b")
+                page.locator('[data-mr-sid="main-b"]').check()
+                page.locator('[data-mr-sid="side-b"]').check()
+                page.locator("#mr-needle").fill("A")
+                page.locator("#mr-text").fill(" B ! ")
+                assert not page.locator("#mr-enabled").is_checked()
+                page.locator("#mr-enabled").check()
+                page.locator("#mr-save").click()
+                page.wait_for_selector("#mr-edit-0")
+                saved=page.evaluate("window.calls.filter(([k])=>k==='save_muse_chat_rules').at(-1)[1].rules[0]")
+                assert saved["account"]=="acc-b" and set(saved["sessions"])=={"side-b","main-b"} and saved["enabled"]
+                assert saved["action"]=={"kind":"reply","contains":"A","text":" B ! "}
+                page.locator("#mr-edit-0").click()
+                page.locator("#mr-kind").select_option("site")
+                page.locator("#mr-host").fill("shop.example")
+                page.locator("#mr-enabled").uncheck()
+                page.locator("#mr-save").click()
+                page.wait_for_function("window.calls.filter(([k])=>k==='save_muse_chat_rules').length===2")
+                saved=page.evaluate("window.calls.filter(([k])=>k==='save_muse_chat_rules').at(-1)[1].rules[0]")
+                assert not saved["enabled"] and saved["action"]=={"kind":"site","host":"shop.example"}
+                page.locator("#modal-cancel-btn").click()
+                assert page.locator("#open-muse-chat-rules").is_visible()
+                assert not page.locator("#modal-auto-approve-checkbox").is_checked()
             else:
                 assert not page.locator("#muse-software-render").count()
             calls=[x[0] for x in page.evaluate("window.calls")]

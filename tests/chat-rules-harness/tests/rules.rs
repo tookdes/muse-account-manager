@@ -1,0 +1,295 @@
+use muse_chat_rules_tests::{chat_rule_events::*, chat_rules::*};
+use serde_json::{json, Value};
+use std::{fs, path::PathBuf};
+fn rule() -> Rule {
+  Rule {
+    id: "r1".into(),
+    account: "a".into(),
+    sessions: vec!["main".into(), "side1".into()],
+    enabled: true,
+    action: Action::Reply {
+      contains: "A".into(),
+      text: "B".into(),
+    },
+  }
+}
+fn row(seq: i64, id: &str, role: &str, text: &str) -> Value {
+  json!({"seq":seq,"payload":{"message_id":id,"role":role,"status":"done","display_text":text}})
+}
+fn cap() -> Value {
+  json!({"approval_id":"p","session_id":"side1","status":"pending","approval_type":"egress","host":"store.example","method":"GET","url":"https://store.example/item","decision_options":[{"kind":"allow_once"}],"message_revision":3})
+}
+fn card_snapshot(rows: Vec<Value>) -> Snapshot {
+  cards(&json!({"result":{"pending_approvals":rows}})).unwrap()
+}
+struct Temp(PathBuf);
+impl Drop for Temp {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.0);
+  }
+}
+fn temp() -> Temp {
+  let p = std::env::temp_dir().join(format!(
+    "muse-test-{}-{:?}",
+    std::process::id(),
+    std::thread::current().id()
+  ));
+  fs::create_dir_all(&p).unwrap();
+  Temp(p)
+}
+#[test]
+fn selected_only() {
+  let c = Config {
+    version: 1,
+    rules: vec![rule()],
+  };
+  assert!(c.selected("a", "main").next().is_some());
+  assert!(c.selected("a", "side1").next().is_some());
+  for (a, s) in [("b", "main"), ("a", "side2"), ("a", ""), ("", "main")] {
+    assert!(c.selected(a, s).next().is_none())
+  }
+  assert!(!Config::default().enabled());
+}
+#[test]
+fn no_wildcard_or_whitespace_or_duplicate_rule() {
+  let mut r = rule();
+  assert!(validate(&[r.clone()]).is_ok());
+  assert!(validate(&[r.clone(), r.clone()]).is_err());
+  r.sessions = vec!["*".into()];
+  assert!(validate(&[r.clone()]).is_err());
+  let mut r = rule();
+  for bad in [
+    "*.example.com",
+    "https://site.example",
+    "ok.example/path",
+    "site.example:8443",
+  ] {
+    r.action = Action::Site { host: bad.into() };
+    assert!(validate(&[r.clone()]).is_err())
+  }
+}
+#[test]
+fn sessions_use_explicit_primary_not_first_or_title() {
+  let v = json!({"ok":true,"result":{"sessions":[{"id":"a","title":"主聊天"},{"id":"b","title":"H","is_primary":true},{"id":"c","is_archived":true},{"id":"b"}]}});
+  let s = sessions(&v).unwrap();
+  assert_eq!(s.len(), 2);
+  assert_eq!((&s[0].id[..], s[0].primary), ("b", true));
+  assert!(!s[1].primary)
+}
+#[test]
+fn baseline_dedup_rewind_and_recold() {
+  let mut c = Cursor::default();
+  let v = |seq| history(&json!([row(seq, "msg", "assistant", " A ")]), "main").unwrap();
+  let (m, e) = v(5);
+  assert!(c.advance(m, e).is_empty());
+  let (m, e) = v(5);
+  assert!(c.advance(m, e).is_empty());
+  let (m, e) = v(3);
+  assert!(c.advance(m, e).is_empty());
+  let (m, e) = v(5);
+  assert!(c.advance(m, e).is_empty());
+  let (m, e) = v(6);
+  assert_eq!(c.advance(m, e)[0].text, " A ");
+  let (m, e) = v(7);
+  assert!(Cursor::default().advance(m, e).is_empty())
+}
+#[test]
+fn rejects_foreign_self_fake_tool_and_nonfinal() {
+  let mut foreign = row(5, "x", "assistant", "A");
+  foreign["session_id"] = json!("other");
+  let mut pending = row(7, "z", "assistant", "A");
+  pending["status"] = json!("streaming");
+  let v = json!([foreign,pending,{"seq":10,"event":"message.tool","role":"assistant","id":"tool","text":"A"},row(2,"y","user","B"),row(3,"a","assistant","A"),{"seq":9,"role":"assistant","text":"A"}]);
+  let (m, rs) = history(&v, "main").unwrap();
+  assert_eq!(m, 10);
+  assert_eq!(rs.iter().filter(|e| e.complete).count(), 2);
+  assert!(rs[0].user);
+  assert!(!rs[1].user);
+  assert!(history(&json!({"session_id":"other","chat_events":[]}), "main").is_err());
+}
+#[test]
+fn account_chat_scoped_ledger_survives_reopen_and_cas() {
+  let t = temp();
+  let c = Config {
+    version: 1,
+    rules: vec![rule()],
+  };
+  save(&t.0, &c, 0).unwrap();
+  assert!(save(&t.0, &c, 0).is_err());
+  assert_eq!(load(&t.0).unwrap().version, 1);
+  let act = |a, s, ev, txt| {
+    claim(
+      &mut db(&t.0).unwrap(),
+      &c,
+      a,
+      s,
+      "reply",
+      ev,
+      Some(("node", txt)),
+    )
+    .unwrap()
+  };
+  assert!(act("a", "main", "m", "B"));
+  assert!(!act("a", "main", "m", "B"));
+  assert!(act("a", "side1", "m", "B"));
+  assert!(act("b", "main", "m", "B"));
+  human(
+    &db(&t.0).unwrap(),
+    "a",
+    "main",
+    &["node"],
+    "different representation",
+  )
+  .unwrap();
+  assert!(!act("a", "main", "m2", "X"));
+  human(&db(&t.0).unwrap(), "a", "main", &["server-assigned"], "B").unwrap();
+  assert!(!act("a", "main", "m2", "X"));
+  human(&db(&t.0).unwrap(), "a", "main", &["genuine-human"], "go on").unwrap();
+  assert!(!act("a", "main", "m", "B"));
+  assert!(act("a", "main", "m2", "X"));
+  let c2 = Config {
+    version: 2,
+    rules: vec![],
+  };
+  save(&t.0, &c2, 1).unwrap();
+  assert!(!claim(&mut db(&t.0).unwrap(), &c, "a", "main", "site", "new", None).unwrap());
+}
+#[test]
+fn baseline_card_never_replays_after_disappearance() {
+  let mut c = Cursor::default();
+  let snap = card_snapshot(vec![cap()]);
+  assert!(c.new_cards(&snap, "side1").is_empty());
+  assert!(c.new_cards(&card_snapshot(vec![]), "side1").is_empty());
+  assert!(c.new_cards(&snap, "side1").is_empty());
+}
+#[test]
+fn baseline_unrecognised_card_does_not_become_eligible_later() {
+  let mut c = Cursor::default();
+  let mut old = cap();
+  old.as_object_mut().unwrap().remove("session_id");
+  assert!(c.new_cards(&card_snapshot(vec![old]), "side1").is_empty());
+  assert!(c.new_cards(&card_snapshot(vec![cap()]), "side1").is_empty())
+}
+#[test]
+fn new_exact_card_one_time_only_in_owner() {
+  let mut c = Cursor::default();
+  let mut other = Cursor::default();
+  let empty = card_snapshot(vec![]);
+  assert!(c.new_cards(&empty, "side1").is_empty());
+  assert!(other.new_cards(&empty, "main").is_empty());
+  let snap = card_snapshot(vec![cap()]);
+  assert!(other.new_cards(&snap, "main").is_empty());
+  let q = c.new_cards(&snap, "side1");
+  assert_eq!(q.len(), 1);
+  assert_eq!(q[0].host, "store.example");
+  assert_eq!(q[0].revision, 3);
+  assert!(c.new_cards(&snap, "side1").is_empty())
+}
+#[test]
+fn ambiguous_purchase_credentials_and_ownerless_stay_manual() {
+  let mut changes = vec![];
+  for (k, v) in [
+    ("approval_type", json!("buy")),
+    ("amount", json!(2)),
+    ("method", json!("POST")),
+    ("context", json!({"domain":"other.example"})),
+    ("order", json!({})),
+    ("status", json!("done")),
+    ("decision_options", json!(["allow_always"])),
+    ("url", json!("https://other.example")),
+    ("tool_name", json!("checkout")),
+    ("credential_selection_required", json!(true)),
+    ("metadata", json!({"session_id":"main"})),
+  ] {
+    let mut a = cap();
+    a[k] = v;
+    changes.push(a)
+  }
+  for key in [
+    "host",
+    "message_revision",
+    "decision_options",
+    "session_id",
+    "approval_type",
+  ] {
+    let mut v = cap();
+    v.as_object_mut().unwrap().remove(key);
+    v["root_session_id"] = json!("side1");
+    changes.push(v)
+  }
+  for v in changes {
+    assert!(card_snapshot(vec![v.clone()]).eligible.is_empty(), "{v}");
+  }
+  assert!(card_snapshot(vec![cap(), cap()]).eligible.is_empty())
+}
+
+#[test]
+fn methods_urls_and_ownership_must_be_affirmative() {
+  for (k, v) in [
+    ("root_session_id", json!("other")),
+    ("method", json!(null)),
+    ("method", json!(true)),
+    ("url", json!(null)),
+    ("url", json!("http://store.example")),
+    ("url", json!("https://store.example:8443")),
+    ("request", json!({"method":"POST"})),
+    (
+      "destination",
+      json!({"host":"store.example","method":"PATCH"}),
+    ),
+  ] {
+    let mut q = cap();
+    q[k] = v;
+    assert!(card_snapshot(vec![q.clone()]).eligible.is_empty(), "{q}");
+  }
+  for k in ["method", "url"] {
+    let mut q = cap();
+    q.as_object_mut().unwrap().remove(k);
+    assert!(card_snapshot(vec![q]).eligible.is_empty())
+  }
+}
+#[test]
+fn incomplete_later_finalized_and_canonical_id() {
+  let mut c = Cursor::default();
+  let (h, r) = history(&json!([]), "s").unwrap();
+  c.advance(h, r);
+  let mut partial = row(2, "real-server-id", "assistant", "A");
+  partial["payload"]["status"] = json!("streaming");
+  let (h, r) = history(&json!([partial.clone()]), "s").unwrap();
+  let e = c.advance(h, r);
+  assert!(!e[0].complete);
+  partial["payload"]["status"] = json!("done");
+  partial["id"] = json!("wrapper-id");
+  let (h, r) = history(&json!([partial.clone()]), "s").unwrap();
+  let e = c.advance(h, r);
+  assert!(e[0].complete);
+  assert_eq!(e[0].ids, vec!["real-server-id"]);
+  let (h, r) = history(&json!([partial.clone()]), "s").unwrap();
+  assert!(c.advance(h, r).is_empty());
+  partial["payload"].as_object_mut().unwrap().remove("status");
+  let (_, r) = history(&json!([partial.clone()]), "s").unwrap();
+  assert!(!r[0].complete);
+  partial["payload"]["status"] = json!("done");
+  partial["payload"]
+    .as_object_mut()
+    .unwrap()
+    .remove("message_id");
+  let (_, r) = history(&json!([partial]), "s").unwrap();
+  assert!(!r[0].complete);
+}
+
+#[test]
+fn nested_owners_revision_and_id_must_agree() {
+  let h =
+    json!({"result":{"session_id":"foreign","data":{"chat_events":[row(1,"m","assistant","A")]}}});
+  assert!(history(&h, "s").is_err());
+  for (k, v) in [
+    ("expected_message_revision", json!(9)),
+    ("approval_id", json!("other")),
+    ("metadata", json!({"session_id":"other"})),
+  ] {
+    let mut w = json!({"approval":cap()});
+    w[k] = v;
+    assert!(card_snapshot(vec![w.clone()]).eligible.is_empty(), "{w}");
+  }
+}
