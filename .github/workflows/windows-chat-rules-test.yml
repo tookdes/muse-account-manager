@@ -1,0 +1,92 @@
+name: Windows test package - Muse Chat Rules
+
+on:
+  push:
+    branches: [feat/muse-chat-rules]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: muse-chat-rules-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 installer
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - run: node --test tests/*.test.mjs
+      - run: cargo test --locked --manifest-path tests/chat-rules-harness/Cargo.toml
+      # Use the base config (no externally downloaded optional proxy sidecar).
+      - run: npm run tauri -- build --ci --target x86_64-pc-windows-msvc --bundles nsis
+      - name: Verify and stage PE installer
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe)
+          if ($files.Count -ne 1) { throw "Expected exactly one installer, got $($files.Count)" }
+          $exe = $files[0]
+          # The NSIS stub is normally PE32. Check the Rust application, not the installer, for AMD64.
+          $app = 'src-tauri/target/x86_64-pc-windows-msvc/release/multi-agent-account-manager.exe'
+          $appReader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead((Resolve-Path $app)))
+          try {
+            $appReader.BaseStream.Seek(0x3c,'Begin') | Out-Null
+            $appHdr = $appReader.ReadUInt32()
+            $appReader.BaseStream.Seek($appHdr,'Begin') | Out-Null
+            if ($appReader.ReadUInt32() -ne 0x4550 -or $appReader.ReadUInt16() -ne 0x8664) { throw 'Rust application is not PE/AMD64' }
+          } finally { $appReader.Dispose() }
+          if ($exe.Length -lt 65536) { throw 'Installer is unexpectedly small' }
+          $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($exe.FullName))
+          try {
+            if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Missing DOS executable header' }
+            $reader.BaseStream.Seek(0x3c,'Begin') | Out-Null
+            $pe = $reader.ReadUInt32()
+            $reader.BaseStream.Seek($pe,'Begin') | Out-Null
+            if ($reader.ReadUInt32() -ne 0x4550) { throw 'Missing PE executable header' }
+          } finally { $reader.Dispose() }
+          New-Item -ItemType Directory -Path out | Out-Null
+          Copy-Item -LiteralPath $exe.FullName out/muse-account-manager-windows-x64-setup.exe
+          Push-Location out
+          $p = 'muse-account-manager-windows-x64-setup.exe'
+          $hash = (Get-FileHash -Algorithm SHA256 $p).Hash.ToLowerInvariant()
+          "$hash  $p" | Set-Content -Encoding ascii SHA256SUMS.txt
+          $env:GITHUB_SHA | Set-Content -Encoding ascii SOURCE-COMMIT.txt
+          Get-Content SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: muse-windows-x64
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Test pending Muse login import on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name=protocol_probe_preserves_pending_windows_import_until_web_login
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --lib "$test_name" -- --list | tee "$RUNNER_TEMP/muse-tests.txt"
+          grep -F "$test_name: test" "$RUNNER_TEMP/muse-tests.txt"
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --lib "$test_name"
+          for test_name in software_render_ explicit_and_system_path_precedence_never_silently_fallback idle_suspend_completion_does_not_hide_reactivated_windows_view; do
+            grep -F "$test_name" <(cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --lib "$test_name" -- --list)
+            cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --lib "$test_name"
+          done
+
