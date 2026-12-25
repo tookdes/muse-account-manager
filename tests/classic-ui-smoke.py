@@ -32,9 +32,9 @@ window.__TAURI_INTERNALS__ = {
  transformCallback:()=>1, unregisterCallback:()=>{}, convertFileSrc:x=>x,
  invoke: async (cmd,args={})=>{
    window.calls.push([cmd,args]); if(cmd==="get_manager_state") return state;
-   if(cmd==="get_muse_chat_rules")return {config:structuredClone(chatRules),status:{}};
+   if(cmd==="get_muse_chat_rules")return {config:structuredClone(chatRules),status:{},global_approve:true};
    if(cmd==="list_muse_rule_sessions")return args.account==="acc-b"?[{id:"main-b",title:"B主聊",primary:true},{id:"side-b",title:"采购测试",primary:false}]:[{id:"main-a",title:"A主聊",primary:true}];
-   if(cmd==="save_muse_chat_rules"){if(args.version!==chatRules.version)throw Error("stale");chatRules={version:args.version+1,rules:structuredClone(args.rules)};return {config:structuredClone(chatRules),status:{}}}
+   if(cmd==="save_muse_chat_rules"){if(args.version!==chatRules.version)throw Error("stale");chatRules={version:args.version+1,rules:structuredClone(args.rules)};return {config:structuredClone(chatRules),status:{},global_approve:true}}
    if(cmd==="software_render_preference") return args.enabled ?? false;
    if(cmd==="get_singbox_executable_path") return sb;
    if(cmd==="pick_singbox_executable_path") return "C:/my tools/sing-box.exe";
@@ -71,6 +71,8 @@ try:
                 page.locator("#mr-account").select_option("acc-b")
                 page.locator('[data-mr-sid="main-b"]').check()
                 page.locator('[data-mr-sid="side-b"]').check()
+                assert not page.locator("#mr-reply").is_checked() and not page.locator("#mr-approve").is_checked()
+                page.locator("#mr-reply").check()
                 page.locator("#mr-needle").fill("A")
                 page.locator("#mr-text").fill(" B ! ")
                 assert not page.locator("#mr-enabled").is_checked()
@@ -81,13 +83,15 @@ try:
                 assert saved["account"]=="acc-b" and set(saved["sessions"])=={"side-b","main-b"} and saved["enabled"]
                 assert saved["action"]=={"kind":"reply","contains":"A","text":" B ! "}
                 page.locator("#mr-edit-0").click()
-                page.locator("#mr-kind").select_option("site")
-                page.locator("#mr-host").fill("shop.example")
-                page.locator("#mr-enabled").uncheck()
+                assert page.locator("#mr-reply").is_checked()
+                assert not page.locator("#mr-approve").is_checked()
+                page.locator("#mr-approve").check()
+                assert not page.locator("#mr-host").count()
+                assert page.locator("#mr-reply").is_checked()
                 page.locator("#mr-save").click()
                 page.wait_for_function("window.calls.filter(([k])=>k==='save_muse_chat_rules').length===2")
                 saved=page.evaluate("window.calls.filter(([k])=>k==='save_muse_chat_rules').at(-1)[1].rules[0]")
-                assert not saved["enabled"] and saved["action"]=={"kind":"site","host":"shop.example"}
+                assert saved["enabled"] and saved["action"]=={"kind":"conversation","reply":{"contains":"A","text":" B ! "},"approve":True}
                 page.locator("#modal-cancel-btn").click()
                 assert page.locator("#open-muse-chat-rules").is_visible()
                 assert not page.locator("#modal-auto-approve-checkbox").is_checked()

@@ -7,8 +7,46 @@ use std::{collections::HashSet, path::Path};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-  Reply { contains: String, text: String },
-  Site { host: String },
+  Reply {
+    contains: String,
+    text: String,
+  },
+  // Keep the old narrow rule exactly as stored. Never migrate it to Approve.
+  Site {
+    host: String,
+  },
+  Conversation {
+    reply: Option<KeywordReply>,
+    approve: bool,
+  },
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KeywordReply {
+  pub contains: String,
+  pub text: String,
+}
+impl Action {
+  pub fn reply(&self) -> Option<(&str, &str)> {
+    match self {
+      Self::Reply { contains, text } => Some((contains, text)),
+      Self::Conversation { reply: Some(r), .. } => Some((&r.contains, &r.text)),
+      _ => None,
+    }
+  }
+  pub fn has_approval(&self) -> bool {
+    matches!(
+      self,
+      Self::Site { .. } | Self::Conversation { approve: true, .. }
+    )
+  }
+  pub fn approves(&self, legacy_host: Option<&str>) -> bool {
+    match self {
+      Self::Site { host } => legacy_host == Some(host.as_str()),
+      Self::Conversation { approve: true, .. } => true,
+      _ => false,
+    }
+  }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -56,17 +94,22 @@ pub fn validate(rules: &[Rule]) -> Result<(), String> {
     {
       return Err("请选择账号和会话，规则或会话标识不正确".into());
     }
-    match &r.action {
-      Action::Reply { contains, text }
-        if !contains.trim().is_empty()
-          && contains.len() <= 512
-          && !text.trim().is_empty()
-          && text.len() <= 8192 =>
+    if let Some((contains, text)) = r.action.reply() {
+      if contains.trim().is_empty()
+        || contains.len() > 512
+        || text.trim().is_empty()
+        || text.len() > 8192
       {
-        ()
+        return Err("关键词或回复无效".into());
       }
-      Action::Site { host } if valid_host(host) => (),
-      _ => return Err("关键词、回复或准确域名无效（不支持通配符）".into()),
+    }
+    match &r.action {
+      Action::Site { host } if !valid_host(host) => return Err("旧站点授权域名无效".into()),
+      Action::Conversation {
+        reply: None,
+        approve: false,
+      } => return Err("至少选择一项动作".into()),
+      _ => (),
     }
   }
   Ok(())
@@ -85,6 +128,62 @@ impl Config {
       .rules
       .iter()
       .filter(move |r| r.enabled && r.account == account && r.sessions.iter().any(|s| s == sid))
+  }
+}
+/// All native automatic paths use this account+approval-id reservation. Global
+/// mode keeps its legacy chooser; a scoped rule may handle a different card it
+/// rejects. With scoped approval enabled, the first accepted policy owns the ID.
+#[derive(Default)]
+pub struct ApprovalDispatch {
+  scoped_accounts: HashSet<String>,
+  scoped_seen: HashSet<(String, String)>,
+  global_seen: HashSet<(String, String)>,
+}
+impl ApprovalDispatch {
+  pub fn load(dir: &Path, c: &Config) -> Self {
+    let mut s = Self::default();
+    s.configure(c);
+    if dir.join("muse-chat-rules.db").exists() {
+      if let Ok(conn) = db(dir) {
+        if let Ok(mut q) =
+          conn.prepare("SELECT account,event FROM claims WHERE kind IN ('site','approval')")
+        {
+          if let Ok(rows) = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) {
+            for row in rows.flatten() {
+              s.scoped_seen.insert(row);
+            }
+          }
+        }
+      }
+    }
+    s
+  }
+  pub fn configure(&mut self, c: &Config) {
+    self.scoped_accounts = c
+      .rules
+      .iter()
+      .filter(|r| r.enabled && r.action.has_approval())
+      .map(|r| r.account.clone())
+      .collect();
+  }
+  pub fn global(&mut self, account: &str, id: &str) -> bool {
+    let key = (account.to_string(), id.to_string());
+    if self.scoped_seen.contains(&key) {
+      return false;
+    }
+    if self.scoped_accounts.contains(account) && self.global_seen.contains(&key) {
+      return false;
+    }
+    self.global_seen.insert(key);
+    true
+  }
+  pub fn scoped(&mut self, account: &str, id: &str) -> bool {
+    let key = (account.to_string(), id.to_string());
+    if self.global_seen.contains(&key) || self.scoped_seen.contains(&key) {
+      return false;
+    }
+    self.scoped_seen.insert(key);
+    true
   }
 }
 pub fn db(dir: &Path) -> Result<Connection, String> {
@@ -209,6 +308,10 @@ pub fn claim(
   {
     return Ok(false);
   }
+  if kind=="approval" && t.query_row(
+    "SELECT EXISTS(SELECT 1 FROM claims WHERE account=?1 AND event=?2 AND kind IN ('site','approval'))",
+    params![account,event],|r|r.get::<_,bool>(0),
+  ).map_err(|e|e.to_string())? {return Ok(false)}
   let n = t
     .execute(
       "INSERT OR IGNORE INTO claims VALUES(?,?,?,?)",

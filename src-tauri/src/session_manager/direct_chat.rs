@@ -300,6 +300,8 @@ impl SessionManager {
       &cookie_header,
       None,
       &self.auto_approve,
+      &self.approval_dispatch,
+      &target_key.uuid,
       true,
       initial_outcome,
       progress_tx,
@@ -2662,6 +2664,8 @@ impl SessionManager {
       &cookie_header,
       bound_thread_url,
       &mgr.auto_approve,
+      &mgr.approval_dispatch,
+      &target_key.uuid,
       true,
       initial_outcome,
       Some(prog_tx),
@@ -3396,6 +3400,8 @@ impl SessionManager {
                   None
                 },
                 &mgr.auto_approve,
+                &mgr.approval_dispatch,
+                &effective_key.uuid,
                 true,
                 muse_res,
                 Some(prog_tx.clone()),
@@ -3573,6 +3579,8 @@ impl SessionManager {
               &cookie_header,
               bound_thread_url.as_deref(),
               &mgr.auto_approve,
+              &mgr.approval_dispatch,
+              &key.uuid,
               true,
               initial_outcome,
               Some(prog_tx),
@@ -4281,6 +4289,7 @@ impl SessionManager {
     raw_uuid: &str,
     msg_id: &str,
     decision: &str,
+    expected_auto_id:Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -4346,6 +4355,9 @@ impl SessionManager {
               Some(ti) => &chat.archived_topics[ti].messages[mi],
               None => &chat.messages[mi],
             };
+            if let Some(expected)=expected_auto_id {
+              if !self.auto_approve.load(Ordering::SeqCst)||!m.pending_approval.as_ref().is_some_and(|ap|ap.approval_id==expected&&matches!(ap.provider.as_str(),"muse"|"hark")){return Err("自动审批已停用或请求已变化".into())}
+            }
             m.pending_approval.as_ref().is_some_and(|ap| ap.provider == "desktop")
           };
           if is_desktop {
@@ -4467,6 +4479,9 @@ impl SessionManager {
         .find(|m| m.role == "user")
         .map(|m| m.content.clone())
         .unwrap_or_default();
+      if let Some(expected)=expected_auto_id {
+        if !self.auto_approve.load(Ordering::SeqCst)||!locked.store.cue_direct_chats[pos].messages[msg_idx].pending_approval.as_ref().is_some_and(|ap|ap.approval_id==expected&&matches!(ap.provider.as_str(),"muse"|"hark")){return Err("自动审批已停用或请求已变化".into())}
+      }
       let approval = locked.store.cue_direct_chats[pos].messages[msg_idx]
         .pending_approval
         .take()
@@ -4639,6 +4654,8 @@ impl SessionManager {
             &cookie_header,
             bound_thread_url.as_deref(),
             &mgr.auto_approve,
+            &mgr.approval_dispatch,
+            &key.uuid,
             !is_negative_approval_decision(&clean_decision),
             initial_outcome,
             Some(prog_tx),
@@ -4788,6 +4805,7 @@ impl SessionManager {
     msg_id: String,
     decision: String,
     input_text: Option<String>,
+    expected_auto_id:Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let clean_decision = decision.trim().to_string();
     if clean_decision.is_empty() {
@@ -4830,6 +4848,9 @@ impl SessionManager {
         .pending_approval
         .as_ref()
         .ok_or_else(|| "当前消息没有待处理的交互或授权请求".to_string())?;
+      if let Some(expected)=expected_auto_id {
+        if !self.auto_approve.load(Ordering::SeqCst)||pending_ref.approval_id!=expected||!matches!(pending_ref.provider.as_str(),"muse"|"hark"){return Err("自动审批已停用或请求已变化".into())}
+      }
       let member_key = locked.store.group_chats[g_idx].messages[msg_idx]
         .sender
         .clone()
@@ -5108,6 +5129,8 @@ impl SessionManager {
         &cookie_header,
         bound_thread_url.as_deref(),
         &mgr.auto_approve,
+        &mgr.approval_dispatch,
+        &member_key.uuid,
         !is_negative_approval_decision(&clean_decision),
         initial_outcome,
         Some(prog_tx),

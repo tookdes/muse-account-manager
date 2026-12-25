@@ -6032,8 +6032,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
 
     const automationTabHtml = `
-      <div class="setting-row"><span class="setting-label">按账号与聊天自动回复 / 单次站点授权</span><button class="btn" type="button" id="open-muse-chat-rules">管理会话规则</button></div>
-      <div class="modal-hint">会话规则与下方旧版全局自动审批互斥，请勿同时启用。</div>
+      <div class="setting-row"><span class="setting-label">按账号与聊天自动回复 / 自动审批</span><button class="btn" type="button" id="open-muse-chat-rules">管理会话规则</button></div>
+      <div class="modal-hint">会话规则与下方全局自动审批可独立启用；原生卡片按账号和审批ID去重。全局开关仍按原有策略覆盖其他会话。</div>
       <label class="setting-row" for="modal-auto-approve-checkbox">
         <span class="setting-label">${isMobile ? t("自动审批权限请求（协议模式）") : t("自动审批权限请求（前台与后台保活账号）")}</span>
         <input id="modal-auto-approve-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoApprove ? "checked" : ""} ${saving ? "disabled" : ""} />

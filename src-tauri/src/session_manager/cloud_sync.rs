@@ -1835,10 +1835,6 @@ impl SessionManager {
         }
       }
       if restored_app_config {
-        if locked.chat_rule_config.enabled() || locked.chat_rules_error.is_some() {
-          locked.store.settings.auto_approve=false;
-        }
-        if locked.store.settings.auto_approve {locked.legacy_approval_used_this_run=true;}
         self.auto_approve.store(locked.store.settings.auto_approve, Ordering::SeqCst);
         self.ui_zoom_percent.store(locked.store.settings.ui_zoom_percent, Ordering::SeqCst);
         #[cfg(desktop)]

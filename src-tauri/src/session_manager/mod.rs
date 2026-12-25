@@ -490,10 +490,10 @@ impl InnerState {
 }
 
 pub(crate) struct InnerState {
-  legacy_approval_used_this_run: bool,
   chat_rule_config: crate::chat_rules::Config,
   chat_rules_error: Option<String>,
   chat_rule_status: HashMap<String,String>,
+  chat_rule_diagnostics: HashMap<String,Vec<String>>,
   storage: AccountStorage,
   pub(crate) app_data_dir: PathBuf,
   pub(crate) store: AccountsStoreFile,
@@ -897,12 +897,26 @@ fn pick_muse_auto_approve_decision(approval: &DirectApprovalRequest) -> Option<S
 }
 
 #[allow(clippy::too_many_arguments)]
+// Existing global chooser remains unchanged. Reserve actual automatic
+// decisions so it cannot race the scoped native worker.
+fn pick_coordinated_global(
+  dispatch:&std::sync::Mutex<crate::chat_rules::ApprovalDispatch>,
+  account:&str,
+  provider:&ProviderId,
+  approval:&DirectApprovalRequest,
+)->Option<String>{
+  let decision=pick_protocol_auto_approve_decision(provider,approval)?;
+  if provider.is_muse() && !dispatch.lock().ok()?.global(account,approval.approval_id.trim()){return None}
+  Some(decision)
+}
 pub(crate) async fn auto_resolve_protocol_approvals(
   provider_id: &ProviderId,
   proxy_url: Option<&Url>,
   cookie_header: &str,
   bound_thread_url: Option<&str>,
   auto_approve_flag: &AtomicBool,
+  dispatch:&std::sync::Mutex<crate::chat_rules::ApprovalDispatch>,
+  account_uuid:&str,
   allow_auto_approve: bool,
   initial_outcome: crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -937,7 +951,7 @@ pub(crate) async fn auto_resolve_protocol_approvals(
         approval,
       };
     }
-    let Some(decision) = pick_protocol_auto_approve_decision(provider_id, &approval) else {
+    let Some(decision) = pick_coordinated_global(dispatch,account_uuid,provider_id,&approval) else {
       return crate::protocol_client::ProtocolOutcome::NeedsApproval {
         partial_text: base_text,
         thread_url: last_thread_url,
@@ -977,7 +991,7 @@ pub(crate) async fn auto_resolve_protocol_approvals(
             .map(ToString::to_string)
         });
       let pick_fn = |req: &DirectApprovalRequest| {
-        pick_protocol_auto_approve_decision(&ProviderId::muse(), req)
+        if auto_approve_flag.load(Ordering::SeqCst){pick_coordinated_global(dispatch, account_uuid, &ProviderId::muse(),req)}else{None}
       };
       let inline_aa = crate::protocol_muse::MuseInlineAutoApprove {
         enabled: auto_approve_flag,
@@ -1086,6 +1100,7 @@ pub struct SessionManager {
   quota_refresh_running: AtomicBool,
   minimize_to_tray: AtomicBool,
   pub(crate) auto_approve: AtomicBool,
+  pub(crate) approval_dispatch: std::sync::Mutex<crate::chat_rules::ApprovalDispatch>,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
@@ -1182,11 +1197,6 @@ impl SessionManager {
       Ok(c)=>(c,None), Err(e)=>(crate::chat_rules::Config::default(),Some(format!("会话规则库读取失败：{e}"))),
     };
     let mut startup_store_dirty = false;
-    if loaded.store.settings.auto_approve && (chat_rule_config.enabled() || chat_rules_error.is_some()) {
-      loaded.store.settings.auto_approve = false;
-      startup_store_dirty = true;
-      loaded.startup_notice=Some("全局自动审批已关闭，避免绕过本机会话规则".into());
-    }
     let prev_device_id = loaded.store.settings.webdav.sync_device_id.clone();
     let _local_device_id = loaded.store.settings.webdav.ensure_device_id();
     if loaded.store.settings.webdav.sync_device_id != prev_device_id {
@@ -1231,6 +1241,7 @@ impl SessionManager {
       quota_refresh_running: AtomicBool::new(false),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
+      approval_dispatch:std::sync::Mutex::new(crate::chat_rules::ApprovalDispatch::load(&app_data_dir,&chat_rule_config)),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
@@ -1277,8 +1288,7 @@ impl SessionManager {
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
-        legacy_approval_used_this_run:initial_auto_approve,
-        chat_rule_config, chat_rules_error, chat_rule_status: HashMap::new(),
+        chat_rule_config, chat_rules_error, chat_rule_status: HashMap::new(), chat_rule_diagnostics:HashMap::new(),
         storage: loaded.storage,
         app_data_dir,
         store: loaded.store,
@@ -1397,10 +1407,13 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let pick = |req:&DirectApprovalRequest| if self.auto_approve.load(Ordering::SeqCst) {
+      pick_coordinated_global(&self.approval_dispatch,&base_key.uuid,&ProviderId::muse(),req)
+    } else {None};
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
       enabled: &self.auto_approve,
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
-      pick_decision: &pick_muse_auto_approve_decision,
+      pick_decision: &pick,
     };
     let res = Box::pin(crate::protocol_muse::send_and_stream_reply_with_auto_approve(
       proxy_url,
@@ -1440,10 +1453,13 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let pick = |req:&DirectApprovalRequest| if self.auto_approve.load(Ordering::SeqCst) {
+      pick_coordinated_global(&self.approval_dispatch,&base_key.uuid,&ProviderId::muse(),req)
+    } else {None};
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
       enabled: &self.auto_approve,
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
-      pick_decision: &pick_muse_auto_approve_decision,
+      pick_decision: &pick,
     };
     let res = Box::pin(crate::protocol_muse::send_side_chat_stream_reply(
       &key.uuid,
@@ -1489,10 +1505,13 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let pick = |req:&DirectApprovalRequest| if self.auto_approve.load(Ordering::SeqCst) {
+      pick_coordinated_global(&self.approval_dispatch,&base_key.uuid,&ProviderId::muse(),req)
+    } else {None};
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
       enabled: &self.auto_approve,
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
-      pick_decision: &pick_muse_auto_approve_decision,
+      pick_decision: &pick,
     };
     let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply_with_thread(
       &key.uuid,
@@ -1537,10 +1556,13 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let pick = |req:&DirectApprovalRequest| if self.auto_approve.load(Ordering::SeqCst) {
+      pick_coordinated_global(&self.approval_dispatch,&base_key.uuid,&ProviderId::muse(),req)
+    } else {None};
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
       enabled: &self.auto_approve,
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
-      pick_decision: &pick_muse_auto_approve_decision,
+      pick_decision: &pick,
     };
     let res = Box::pin(crate::protocol_muse::resolve_approval_and_resume_in_session_with_auto_approve(
       proxy_url,
@@ -1617,7 +1639,7 @@ impl SessionManager {
           let locked = mgr.inner.lock().await;
           let mut seen = HashSet::new();
           let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
-          let mut group_ap: Vec<(String, String, String, String)> = Vec::new();
+          let mut group_ap: Vec<(String, String, String, String, AccountKey)> = Vec::new();
           let mut direct_ap: Vec<(ProviderId, String, String, String, String)> = Vec::new();
           let mut resolving_muse: HashSet<AccountKey> = mgr
             .in_flight_protocol_muse
@@ -1714,7 +1736,7 @@ impl SessionManager {
               if sender_key.provider_id.is_muse() || sender_key.provider_id.is_hark() {
                 if let Some(decision) = pick_protocol_auto_approve_decision(&sender_key.provider_id, ap) {
                   if can_trigger_msg(&m.id, &ap.approval_id) {
-                    group_ap.push((g.id.clone(), m.id.clone(), ap.approval_id.clone(), decision));
+                    group_ap.push((g.id.clone(), m.id.clone(), ap.approval_id.clone(), decision, sender_key.clone()));
                   }
                 }
               }
@@ -1834,14 +1856,16 @@ impl SessionManager {
           last_target_sig = target_sig;
         }
 
-        for (gid, mid, aid, decision) in pending_group_approvals {
+        for (gid, mid, aid, decision, key) in pending_group_approvals {
           let mgr_g = Arc::clone(&mgr);
           let app_g = app.clone();
           let trig_g = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
             if !mgr_g.auto_approve.load(Ordering::SeqCst){return;}
+            if key.provider_id.is_muse() && !mgr_g.approval_dispatch.lock().map(|mut d|d.global(&key.uuid,&aid)).unwrap_or(false) {return;}
+            if !mgr_g.auto_approve.load(Ordering::SeqCst){return;}
             if mgr_g
-              .resolve_group_approval(&app_g, gid, mid.clone(), decision, None)
+              .resolve_group_approval(&app_g, gid, mid.clone(), decision, None, Some(&aid))
               .await
               .is_err()
             {
@@ -1857,8 +1881,10 @@ impl SessionManager {
           let trig_d = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
             if !mgr_d.auto_approve.load(Ordering::SeqCst){return;}
+            if pid.is_muse() && !mgr_d.approval_dispatch.lock().map(|mut d|d.global(&uuid,&aid)).unwrap_or(false) {return;}
+            if !mgr_d.auto_approve.load(Ordering::SeqCst){return;}
             if mgr_d
-              .resolve_direct_approval(&app_d, pid.as_str(), &uuid, &mid, &decision)
+              .resolve_direct_approval(&app_d, pid.as_str(), &uuid, &mid, &decision, Some(&aid))
               .await
               .is_err()
             {
@@ -1904,7 +1930,7 @@ impl SessionManager {
               crate::protocol_muse::poll_and_decide_pending_approvals(
                 proxy_url.as_ref(),
                 &cookie_header,
-                |req| if mgr_item.auto_approve.load(Ordering::SeqCst){pick_muse_auto_approve_decision(req)}else{None},
+                |req| if mgr_item.auto_approve.load(Ordering::SeqCst){pick_coordinated_global(&mgr_item.approval_dispatch,&key.uuid,&ProviderId::muse(),req)}else{None},
               ),
             )
             .await

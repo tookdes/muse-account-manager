@@ -316,7 +316,7 @@ async fn resolve_direct_approval(
     return Err("仅账号管理页可以处理单聊授权".to_string());
   }
   mgr
-    .resolve_direct_approval(&app, &provider_id, &uuid, &msg_id, &decision)
+    .resolve_direct_approval(&app, &provider_id, &uuid, &msg_id, &decision, None)
     .await
 }
 
@@ -2740,7 +2740,7 @@ async fn resolve_group_approval(
     return Err("仅账号管理页可以处理群聊授权".to_string());
   }
   mgr
-    .resolve_group_approval(&app, group_id, msg_id, decision, input_text)
+    .resolve_group_approval(&app, group_id, msg_id, decision, input_text, None)
     .await
 }
 

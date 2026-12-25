@@ -1,5 +1,5 @@
-//! Decode only identified session history messages and explicitly scoped network grants.
-//! A tool result, purchase confirmation, or text saying “允许” is NOT a site card.
+//! Identify native pending approval requests with concrete read-only action evidence.
+//! A button label or ordinary message is never authority to send an approval.
 use crate::chat_rules::{valid_host, valid_id};
 use serde_json::Value as V;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -270,8 +270,10 @@ pub fn history(v: &V, sid: &str) -> Result<(i64, Vec<Event>), String> {
 pub struct Card {
   pub id: String,
   pub sid: String,
-  pub host: String,
-  pub revision: i64,
+  pub decision: String,
+  pub revision: Option<i64>,
+  /// Present only for the old, strictly identified read-only HTTPS site grant.
+  pub legacy_site_host: Option<String>,
 }
 fn approval_id(raw: &V) -> Option<&str> {
   let a = raw.get("approval").filter(|v| v.is_object()).unwrap_or(raw);
@@ -289,7 +291,7 @@ fn approval_id(raw: &V) -> Option<&str> {
   }
   Some(first)
 }
-fn site(raw: &V) -> Option<Card> {
+fn legacy_site(raw: &V) -> Option<String> {
   if !raw.is_object() || present(raw, "approval").is_some_and(|v| !v.is_object()) {
     return None;
   }
@@ -577,28 +579,553 @@ fn site(raw: &V) -> Option<Card> {
   if revisions.iter().any(|v| v.as_i64() != Some(revision)) {
     return None;
   }
-  (revision >= 0).then(|| Card {
+  let _ = id;
+  (revision >= 0).then(|| host.clone())
+}
+fn affirmative(code: &str) -> Option<&'static str> {
+  match code.trim().to_ascii_lowercase().as_str() {
+    "allow_once" | "approve_once" | "allow_this_time" | "approve" => Some("allow_once"),
+    "allow" => Some("allow"),
+    _ => None,
+  }
+}
+fn option_codes(v: &V) -> Option<HashSet<&'static str>> {
+  let mut out = HashSet::new();
+  for opt in v.as_array()?.iter().filter(|v| !v.is_null()) {
+    let code = if let Some(code) = opt.as_str() {
+      code
+    } else {
+      if !opt.is_object() {
+        return None;
+      }
+      let fields = ["kind", "decision", "value"]
+        .into_iter()
+        .filter_map(|k| present(opt, k))
+        .collect::<Vec<_>>();
+      let code = fields
+        .first()
+        .copied()
+        .or_else(|| present(opt, "id"))?
+        .as_str()?;
+      if fields.iter().any(|x| x.as_str() != Some(code)) {
+        return None;
+      }
+      if affirmative(code).is_some()
+        && [
+          "destructive",
+          "requires_input",
+          "credential_selection_required",
+          "secretId",
+          "secret_id",
+          "password",
+          "input_mode",
+        ]
+        .into_iter()
+        .any(|k| present(opt, k).is_some_and(|v| v.as_bool() != Some(false)))
+      {
+        continue;
+      }
+      code
+    };
+    if let Some(c) = affirmative(code) {
+      out.insert(c);
+    }
+  }
+  Some(out)
+}
+fn all_options(v: &V) -> impl Iterator<Item = &V> {
+  [
+    "decision_options",
+    "allowed_decisions",
+    "available_decisions",
+    "actions",
+  ]
+  .into_iter()
+  .filter_map(|k| present(v, k))
+  .chain(
+    v.pointer("/server_presentation/decision_options")
+      .filter(|x| !x.is_null()),
+  )
+}
+// Negative evidence can only disqualify, never authorize. Transactions,
+// sharing/credential requests and irreversible mutations need human review.
+fn sensitive_or_mutating(v: &V) -> bool {
+  if [
+    "credential_selection_required",
+    "credentialSelectionRequired",
+    "requires_vault_preapproval",
+    "vault_preapproval",
+    "credential_options",
+    "credential",
+    "credentials",
+    "secretId",
+    "secret_id",
+    "password",
+    "payment_credentials",
+    "requires_password",
+    "requires_input",
+    "input_placeholder",
+    "card_number",
+    "card_security_code",
+    "cvc",
+    "cvv",
+    "requires_user_input",
+    "input_fields",
+    "payment",
+    "purchase",
+    "order",
+    "amount",
+    "amount_cents",
+    "checkout",
+    "payment_intent",
+    "order_id",
+    "command",
+    "sql",
+    "mutation",
+    "destructive",
+    "connector_slug",
+    "requires_payment",
+  ]
+  .into_iter()
+  .any(|k| present(v, k).is_some_and(|x| x.as_bool() != Some(false)))
+  {
+    return true;
+  }
+  if present(v, "input_mode")
+    .is_some_and(|m| !matches!(m.as_str(), Some("none" | "confirmation" | "confirm")))
+  {
+    return true;
+  }
+  let sensitive = [
+    "credential",
+    "password",
+    "secretid",
+    "secret id",
+    "cardfill",
+    "card fill",
+    "credit card",
+    "card number",
+    "payment",
+    "purchase",
+    "checkout",
+    "order",
+    "transfer money",
+    "billing",
+    "charge",
+    "subscribe",
+    "gambling",
+    "sportsbook",
+    "betting",
+    "wager",
+    "securities",
+    "stock order",
+    "prescription",
+    "delete",
+    "remove",
+    "overwrite",
+    "write",
+    "upload",
+    "share information",
+    "send email",
+    "logout",
+    "处方药",
+    "证券",
+    "股票交易",
+    "赌博",
+    "投注",
+    "下注",
+    "密码",
+    "银行卡",
+    "信用卡",
+    "验证码",
+    "付款",
+    "支付",
+    "购买",
+    "下单",
+    "订单",
+    "转账",
+    "充值",
+    "订阅",
+    "删除",
+    "覆盖",
+    "上传",
+    "发送",
+    "注销",
+  ];
+  [
+    "approval_type",
+    "type",
+    "tool_name",
+    "action_type",
+    "title",
+    "summary",
+    "description",
+    "reason",
+  ]
+  .into_iter()
+  .filter_map(|k| strf(v, k))
+  .any(|x| {
+    let normalized = x.to_ascii_lowercase().replace('_', " ").replace('-', " ");
+    sensitive.iter().any(|term| normalized.contains(term))
+  })
+}
+// Positive allowlist of user-opted-in routine read operations; generic
+// tool_consent / a confirm label alone is not a concrete action scope.
+fn read_only_tool(objects: &[&V]) -> bool {
+  let read_kind = |s: &str| {
+    matches!(
+      s,
+      "read_file"
+        | "list_files"
+        | "list_directory"
+        | "search_files"
+        | "read_workspace"
+        | "read_workspace_file"
+        | "list_workspace"
+        | "search_workspace"
+        | "fetch_tool_schema"
+        | "get_tool_schema"
+        | "read_tool_schema"
+        | "list_tools"
+        | "web_search"
+        | "search_web"
+        | "read_url"
+        | "http_get"
+        | "http_head"
+    )
+  };
+  let generic = |s: &str| {
+    matches!(
+      s,
+      "tool_consent"
+        | "tool_permission"
+        | "tool_approval"
+        | "permission"
+        | "approval"
+        | "approval_request"
+        | "permission_request"
+        | "tool"
+    )
+  };
+  let mut positive = false;
+  for obj in objects {
+    for k in ["approval_type", "tool_name", "action_type"] {
+      if let Some(v) = present(obj, k) {
+        let Some(name) = v.as_str() else { return false };
+        if read_kind(name) {
+          positive = true;
+        } else if !generic(name) {
+          return false;
+        }
+      }
+    }
+    for k in ["method", "http_method"] {
+      if present(obj, k).is_some_and(|v| !matches!(v.as_str(), Some("GET" | "HEAD"))) {
+        return false;
+      }
+    }
+  }
+  positive
+}
+fn routine_card(raw: &V, pending_list: bool) -> Option<Card> {
+  if !raw.is_object() || present(raw, "approval").is_some_and(|v| !v.is_object()) {
+    return None;
+  }
+  let item = present(raw, "approval").unwrap_or(raw);
+  let mut objects = vec![item, raw];
+  for obj in [item, raw] {
+    for k in [
+      "metadata",
+      "context",
+      "source",
+      "payload",
+      "request",
+      "server_presentation",
+      "display",
+    ] {
+      if let Some(v) = present(obj, k) {
+        if !v.is_object() {
+          return None;
+        }
+        objects.push(v);
+      }
+    }
+    if let Some(v) = present(obj, "destination") {
+      if v.is_object() {
+        objects.push(v)
+      } else if !v.is_string() {
+        return None;
+      }
+    }
+  }
+  // Legacy site grants are already verified HTTPS GET/HEAD with exact host.
+  // Other native approvals must explicitly name a routine read-only operation.
+  let legacy_site_host = legacy_site(raw);
+  if objects.iter().any(|v| sensitive_or_mutating(v)) {
+    return None;
+  }
+  if legacy_site_host.is_none() && !read_only_tool(&objects) {
+    return None;
+  }
+  let id = approval_id(raw)?;
+  let states = [item, raw]
+    .into_iter()
+    .filter_map(|v| present(v, "status"))
+    .collect::<Vec<_>>();
+  if states.is_empty() && !pending_list {
+    return None;
+  }
+  if !states.is_empty() {
+    let st = states.first()?.as_str()?.trim().to_ascii_lowercase();
+    if !matches!(
+      st.as_str(),
+      "pending" | "requested" | "waiting" | "waiting_approval" | "awaiting_approval"
+    ) || states.iter().any(|v| {
+      !v.as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case(&st))
+    }) {
+      return None;
+    }
+  }
+  let owners = objects
+    .iter()
+    .copied()
+    .flat_map(own_fields)
+    .collect::<Vec<_>>();
+  let sid = owners.first()?.as_str()?;
+  if !valid_id(sid) || owners.iter().any(|v| v.as_str() != Some(sid)) {
+    return None;
+  }
+  if objects
+    .iter()
+    .flat_map(|v| {
+      [
+        "parent_session_id",
+        "root_session_id",
+        "parentSessionId",
+        "rootSessionId",
+      ]
+      .into_iter()
+      .filter_map(move |k| present(v, k))
+    })
+    .any(|v| v.as_str() != Some(sid))
+  {
+    return None;
+  }
+  let primary = all_options(item)
+    .map(option_codes)
+    .collect::<Option<Vec<_>>>()?;
+  if primary.is_empty() || primary.iter().any(|options| options.is_empty()) {
+    return None;
+  }
+  let outer = all_options(raw)
+    .map(option_codes)
+    .collect::<Option<Vec<_>>>()?;
+  if outer.iter().any(|options| options.is_empty()) {
+    return None;
+  }
+  let choice = ["allow_once", "allow"]
+    .into_iter()
+    .find(|kind| primary.iter().chain(outer.iter()).all(|o| o.contains(kind)))?;
+  let revs = [item, raw]
+    .into_iter()
+    .flat_map(|v| {
+      ["message_revision", "expected_message_revision"]
+        .into_iter()
+        .filter_map(move |k| present(v, k))
+    })
+    .collect::<Vec<_>>();
+  let revision = if revs.is_empty() {
+    None
+  } else {
+    let n = revs.first()?.as_i64()?;
+    if n < 0 || revs.iter().any(|v| v.as_i64() != Some(n)) {
+      return None;
+    }
+    Some(n)
+  };
+  Some(Card {
     id: id.into(),
     sid: sid.into(),
-    host: host.clone(),
+    decision: choice.into(),
     revision,
+    legacy_site_host,
   })
+}
+// No card IDs, text, URLs, amounts other than zero/nonzero markers, merchant
+// names, session IDs or credentials leave this decoder. Shape is local only.
+fn redacted_shape(raw: &V) -> String {
+  fn walk(v: &V, path: &str, depth: u8, out: &mut Vec<String>) {
+    if depth > 5 || out.len() >= 80 {
+      return;
+    }
+    let Some(obj) = v.as_object() else { return };
+    for (key, value) in obj {
+      if out.len() >= 80 {
+        break;
+      }
+      let lower = key.to_ascii_lowercase();
+      let known = [
+        "approval",
+        "metadata",
+        "context",
+        "source",
+        "payload",
+        "data",
+        "request",
+        "display",
+        "server_presentation",
+        "order",
+        "payment",
+        "checkout",
+        "transaction",
+        "pricing",
+        "price",
+        "total",
+        "amount",
+        "fees",
+        "merchant",
+        "seller",
+        "recipient",
+      ];
+      let relevant = known.contains(&lower.as_str())
+        || [
+          "amount",
+          "total",
+          "fee",
+          "currency",
+          "price",
+          "pay",
+          "order",
+          "merchant",
+          "seller",
+          "recipient",
+          "action_type",
+          "approval_type",
+          "status",
+          "decision",
+          "scope",
+          "type",
+          "input_mode",
+        ]
+        .into_iter()
+        .any(|part| lower.contains(part));
+      if !relevant
+        || key.len() > 48
+        || !key
+          .bytes()
+          .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+      {
+        continue;
+      }
+      let new = if path.is_empty() {
+        key.clone()
+      } else {
+        format!("{path}.{key}")
+      };
+      let value_shape = match value {
+        V::Null => "null".into(),
+        V::Bool(b) => format!("bool:{b}"),
+        V::Number(n) => {
+          if n.as_f64() == Some(0.0) {
+            "number:zero".into()
+          } else {
+            "number:nonzero".into()
+          }
+        }
+        V::String(s)
+          if lower.contains("currency")
+            && s.len() == 3
+            && s.bytes().all(|b| b.is_ascii_uppercase()) =>
+        {
+          format!("currency:{s}")
+        }
+        V::String(s)
+          if ["approval_type", "action_type", "status", "type"].contains(&lower.as_str())
+            && s.len() <= 40
+            && s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') =>
+        {
+          format!("enum:{s}")
+        }
+        V::String(s)
+          if ["amount", "total", "fee", "price"]
+            .into_iter()
+            .any(|k| lower.contains(k))
+            && s.trim().parse::<f64>().is_ok() =>
+        {
+          if s.trim().parse::<f64>().ok() == Some(0.0) {
+            "numeric-string:zero".into()
+          } else {
+            "numeric-string:nonzero".into()
+          }
+        }
+        V::String(_) => "string".into(),
+        V::Array(a) => {
+          if lower.contains("decision") || lower == "actions" {
+            let codes = a
+              .iter()
+              .filter_map(|o| {
+                o.as_str()
+                  .or_else(|| strf(o, "kind"))
+                  .or_else(|| strf(o, "decision"))
+              })
+              .filter(|s| {
+                matches!(
+                  *s,
+                  "allow_once"
+                    | "allow"
+                    | "approve"
+                    | "approve_once"
+                    | "deny"
+                    | "allow_always"
+                    | "allow_session"
+                    | "deny_always"
+                )
+              })
+              .collect::<Vec<_>>();
+            format!("array:{}", codes.join(","))
+          } else {
+            format!("array(len={})", a.len())
+          }
+        }
+        V::Object(_) => "object".into(),
+      };
+      out.push(format!("{new}={value_shape}"));
+      if value.is_object() {
+        walk(value, &new, depth + 1, out)
+      }
+    }
+  }
+  let mut out = Vec::new();
+  walk(raw, "", 0, &mut out);
+  if out.is_empty() {
+    "无可报告的结构化字段".into()
+  } else {
+    out.join("; ")
+  }
 }
 pub struct Snapshot {
   pub seen: HashSet<String>,
   pub eligible: HashMap<String, Card>,
+  pub pending_count: usize,
+  pub manual_count: usize,
+  pub manual_shapes: Vec<String>,
 }
 pub fn cards(v: &V) -> Result<Snapshot, String> {
   let r = inner(v)?;
-  let arr = ["pending_approvals", "pending", "approvals", "items"]
+  let list_key = ["pending_approvals", "pending", "approvals", "items"]
     .into_iter()
-    .find_map(|k| present(r, k))
+    .find(|k| present(r, k).is_some());
+  let pending_list = r.is_array() || matches!(list_key, Some("pending_approvals" | "pending"));
+  let arr = list_key
+    .and_then(|k| present(r, k))
     .unwrap_or(r)
     .as_array()
     .ok_or("未识别审批列表")?;
   let mut out = HashMap::new();
   let mut duplicates = HashSet::new();
   let mut seen = HashSet::new();
+  let mut manual_shapes = Vec::new();
   for raw in arr {
     // Even an ambiguous card's plausible IDs are remembered. A later
     // representation must not transform a preexisting card into a new request.
@@ -618,8 +1145,10 @@ pub fn cards(v: &V) -> Result<Snapshot, String> {
         duplicates.insert(id.to_string());
       }
     }
-    if let Some(c) = site(raw) {
+    if let Some(c) = routine_card(raw, pending_list) {
       out.insert(c.id.clone(), c);
+    } else if manual_shapes.len() < 8 {
+      manual_shapes.push(redacted_shape(raw));
     }
   }
   for id in duplicates {
@@ -627,6 +1156,9 @@ pub fn cards(v: &V) -> Result<Snapshot, String> {
   }
   Ok(Snapshot {
     seen,
+    pending_count: arr.len(),
+    manual_count: arr.len().saturating_sub(out.len()),
+    manual_shapes,
     eligible: out,
   })
 }

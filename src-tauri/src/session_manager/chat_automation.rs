@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
   chat_rule_events::{Cursor, Session},
-  chat_rules::{self, Action, Config, Rule},
+  chat_rules::{self, Config, Rule},
   protocol_muse::chat_automation::Client,
 };
 use std::collections::{BTreeSet, HashMap};
@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 pub struct View {
   pub config: Config,
   pub status: HashMap<String, String>,
+  pub global_approve: bool,
+  pub diagnostics: HashMap<String, Vec<String>>,
 }
 
 // One transport per account worker; cookies and proxy identity are hashed for
@@ -96,6 +98,8 @@ impl SessionManager {
     Ok(View {
       config: l.chat_rule_config.clone(),
       status: l.chat_rule_status.clone(),
+      global_approve: l.store.settings.auto_approve,
+      diagnostics: l.chat_rule_diagnostics.clone(),
     })
   }
   pub async fn rule_save(&self, rules: Vec<Rule>, version: u64) -> Result<View, String> {
@@ -106,12 +110,6 @@ impl SessionManager {
     }
     if version != l.chat_rule_config.version {
       return Err("规则已更新，请重新打开".into());
-    }
-    if rules.iter().any(|r| r.enabled) && l.store.settings.auto_approve {
-      return Err("先关闭并保存旧版全局自动审批，再启用会话规则".into());
-    }
-    if rules.iter().any(|r| r.enabled) && l.legacy_approval_used_this_run {
-      return Err("本次运行用过旧全局审批。请保存为关闭、完全退出并重开管理器，再启用会话规则；这会清除排队的旧审批及旧网页脚本。".into());
     }
     for r in rules.iter().filter(|r| r.enabled) {
       if !l
@@ -129,10 +127,16 @@ impl SessionManager {
     };
     chat_rules::save(&l.app_data_dir, &c, version)?;
     l.chat_rule_config = c.clone();
+    if let Ok(mut dispatch) = self.approval_dispatch.lock() {
+      dispatch.configure(&c);
+    }
     l.chat_rule_status.clear();
+    l.chat_rule_diagnostics.clear();
     Ok(View {
       config: c,
       status: HashMap::new(),
+      global_approve: l.store.settings.auto_approve,
+      diagnostics: HashMap::new(),
     })
   }
   pub async fn rule_sessions(
@@ -162,10 +166,18 @@ impl SessionManager {
     // Serialize config changes, account deletion and the durable claim. Only dispatched requests cannot be recalled.
     let l = self.inner.lock().await;
     if config.version != l.chat_rule_config.version
-      || l.store.settings.auto_approve
       || !l.store.accounts.iter().any(|a| {
         a.provider_id.is_muse() && a.uuid == account && a.auth_state == AuthState::Authenticated
       })
+    {
+      return Ok(false);
+    }
+    if kind == "approval"
+      && !self
+        .approval_dispatch
+        .lock()
+        .map_err(|_| "审批协调不可用")?
+        .scoped(account, id)
     {
       return Ok(false);
     }
@@ -221,7 +233,7 @@ impl SessionManager {
     let approvals = if c
       .rules
       .iter()
-      .any(|r| r.enabled && r.account == account && matches!(&r.action, Action::Site { .. }))
+      .any(|r| r.enabled && r.account == account && r.action.has_approval())
     {
       match client.cards().await {
         Ok(v) => Some(v),
@@ -244,10 +256,7 @@ impl SessionManager {
         continue;
       }
       let cursor = cur.entry(sid.clone()).or_default();
-      if c
-        .selected(account, sid)
-        .any(|r| matches!(r.action, Action::Reply { .. }))
-      {
+      if c.selected(account, sid).any(|r| r.action.reply().is_some()) {
         if let Ok((max, rows)) = client.history(sid).await {
           let events = cursor.advance(max, rows);
           // Only a genuinely new human message may re-arm a conversation after its own response.
@@ -269,13 +278,13 @@ impl SessionManager {
                   &e.ids.iter().map(String::as_str).collect::<Vec<_>>(),
                   &e.text,
                 )?;
-              } else if let Some(text) = c.selected(account, sid).find_map(|r| match &r.action {
-                Action::Reply { contains, text } if e.text.contains(contains.as_str()) => {
-                  Some(text)
-                }
-                _ => None,
+              } else if let Some(text) = c.selected(account, sid).find_map(|r| {
+                r.action
+                  .reply()
+                  .filter(|(contains, _)| e.text.contains(contains))
+                  .map(|(_, text)| text.to_string())
               }) {
-                proposed = Some((e.ids[0].clone(), text.clone()));
+                proposed = Some((e.ids[0].clone(), text));
               }
             }
           }
@@ -307,10 +316,10 @@ impl SessionManager {
         for card in cursor.new_cards(all, sid) {
           let matches = c
             .selected(account, sid)
-            .any(|r| matches!(&r.action,Action::Site{host} if host==&card.host));
+            .any(|r| r.action.approves(card.legacy_site_host.as_deref()));
           if matches
             && self
-              .rule_claim(c, account, sid, "site", &card.id, None)
+              .rule_claim(c, account, sid, "approval", &card.id, None)
               .await?
           {
             if client.approve(&card).await.is_ok() {
@@ -335,6 +344,19 @@ impl SessionManager {
     } else {
       format!("本轮已提交 {count} 项")
     };
+    if let Some(all) = &approvals {
+      {
+        let mut l = self.inner.lock().await;
+        if c.version == l.chat_rule_config.version {
+          l.chat_rule_diagnostics
+            .insert(account.to_string(), all.manual_shapes.clone());
+        }
+      }
+      status.push_str(&format!(
+        "；原生卡片 {} 张，需人工/未识别 {} 张",
+        all.pending_count, all.manual_count
+      ));
+    }
     if waiting > 0 {
       status.push_str(&format!(
         "；{waiting} 个聊天等待新的人工消息后才能再次自动回复"

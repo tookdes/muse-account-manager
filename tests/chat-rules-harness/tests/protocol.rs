@@ -120,10 +120,27 @@ async fn stale_revision_no_retry_no_permanent_scope() {
     .approve(&chat_rule_events::Card {
       id: "req".into(),
       sid: "chat".into(),
-      host: "shop.example".into(),
-      revision: 11
+      decision: "allow_once".into(),
+      legacy_site_host: Some("shop.example".into()),
+      revision: Some(11)
     })
     .await
     .is_err());
   assert_eq!(CALLS.take(), vec![json!(["req", "allow_once", 11, null])]);
+}
+
+#[tokio::test]
+async fn exact_single_allow_alias_is_sent_without_permanent_scope() {
+  let mut c = adapter::Client::open(None, "fake-test").await.unwrap();
+  STATUS.set(200);
+  c.approve(&chat_rule_events::Card {
+    id: "req".into(),
+    sid: "side".into(),
+    decision: "allow".into(),
+    revision: None,
+    legacy_site_host: None,
+  })
+  .await
+  .unwrap();
+  assert_eq!(CALLS.take(), vec![json!(["req", "allow", null, null])]);
 }

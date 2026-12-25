@@ -5990,6 +5990,7 @@ async fn try_handle_muse_approval(
             ))
             .await;
             if matches!(outcome, MuseDecideOutcome::TransportError(_))
+              && aa.enabled.load(std::sync::atomic::Ordering::SeqCst)
               && Box::pin(reconnect_and_resubscribe_muse(
                 conn,
                 proxy_url,
@@ -5997,6 +5998,7 @@ async fn try_handle_muse_approval(
                 state.session_id.as_deref(),
               ))
               .await
+              && aa.enabled.load(std::sync::atomic::Ordering::SeqCst)
             {
               outcome = Box::pin(decide_muse_approval_reliable(
                 conn,

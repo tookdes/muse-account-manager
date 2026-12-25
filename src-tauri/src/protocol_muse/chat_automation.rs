@@ -50,13 +50,7 @@ impl Client {
     // Do not use the legacy helper which retries conflict by dropping the revision.
     let result = self
       .0
-      .decide_approval_wire(
-        &c.id,
-        "allow_once",
-        Some(c.revision),
-        None,
-        Duration::from_secs(8),
-      )
+      .decide_approval_wire(&c.id, &c.decision, c.revision, None, Duration::from_secs(8))
       .await;
     self.discard_unneeded_stream_state();
     let (st, val) = result.map_err(|_| "审批结果不确定，不会重试")?;

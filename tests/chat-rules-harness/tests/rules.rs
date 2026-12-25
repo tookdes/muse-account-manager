@@ -181,8 +181,8 @@ fn new_exact_card_one_time_only_in_owner() {
   assert!(other.new_cards(&snap, "main").is_empty());
   let q = c.new_cards(&snap, "side1");
   assert_eq!(q.len(), 1);
-  assert_eq!(q[0].host, "store.example");
-  assert_eq!(q[0].revision, 3);
+  assert_eq!(q[0].legacy_site_host.as_deref(), Some("store.example"));
+  assert_eq!(q[0].revision, Some(3));
   assert!(c.new_cards(&snap, "side1").is_empty())
 }
 #[test]
@@ -422,4 +422,113 @@ fn recovery_requires_prior_anchor_and_preserves_seen_cards() {
     c.new_cards(&old, "side1").is_empty(),
     "temporarily absent old card remains seen"
   );
+}
+
+#[test]
+fn ordinary_non_site_native_read_actions_need_explicit_owner_and_one_time_choice() {
+  let base = json!({"approval_id":"r","session_id":"side1","status":"pending","approval_type":"tool_consent","tool_name":"read_file","decision_options":[{"kind":"allow_always"},{"kind":"allow_once"},{"kind":"deny","destructive":true}]});
+  let c = card_snapshot(vec![base.clone()]);
+  let card = c.eligible.get("r").unwrap();
+  assert_eq!(card.sid, "side1");
+  assert_eq!(card.decision, "allow_once");
+  assert_eq!(card.legacy_site_host, None);
+  assert_eq!(card.revision, None);
+  let mut allow = base.clone();
+  allow["decision_options"] = json!(["allow"]);
+  assert_eq!(card_snapshot(vec![allow]).eligible["r"].decision, "allow");
+  for (key, value) in [
+    ("session_id", json!(null)),
+    ("decision_options", json!(["allow_always"])),
+    ("status", json!("resolved")),
+    ("tool_name", json!("shell")),
+    ("tool_name", json!("upload_file")),
+    ("tool_name", json!("delete_file")),
+    ("approval_type", json!("payment_checkout")),
+    ("credential_selection_required", json!(true)),
+    ("amount", json!(42)),
+    ("title", json!("确认购买商品")),
+    ("metadata", json!({"session_id":"foreign"})),
+    ("input_mode", json!("password")),
+    ("method", json!("POST")),
+    ("command", json!("rm -rf /")),
+  ] {
+    let mut v = base.clone();
+    v[key] = value;
+    let s = card_snapshot(vec![v]);
+    assert!(s.eligible.is_empty(), "{key}");
+    assert_eq!(s.manual_count, 1);
+  }
+}
+#[test]
+fn shared_dispatch_and_old_site_rule_migration_are_narrow() {
+  let mut r = rule();
+  r.action = Action::Site {
+    host: "store.example".into(),
+  };
+  let t = temp();
+  let c = Config {
+    version: 1,
+    rules: vec![r.clone()],
+  };
+  save(&t.0, &c, 0).unwrap();
+  let loaded = load(&t.0).unwrap();
+  assert_eq!(loaded.rules[0].action, r.action);
+  assert!(r.action.approves(Some("store.example")));
+  assert!(!r.action.approves(Some("other.example")));
+  assert!(!r.action.approves(None));
+  let mut d = ApprovalDispatch::load(&t.0, &loaded);
+  assert!(d.global("a", "old-global"));
+  assert!(!d.scoped("a", "old-global"));
+  assert!(!d.global("a", "old-global"));
+  assert!(d.scoped("a", "scoped"));
+  assert!(!d.global("a", "scoped"));
+  assert!(d.global("other", "scoped"));
+  assert!(claim(
+    &mut db(&t.0).unwrap(),
+    &loaded,
+    "a",
+    "main",
+    "site",
+    "old-site",
+    None
+  )
+  .unwrap());
+  assert!(!claim(
+    &mut db(&t.0).unwrap(),
+    &loaded,
+    "a",
+    "side1",
+    "approval",
+    "old-site",
+    None
+  )
+  .unwrap());
+  let mut restarted = ApprovalDispatch::load(&t.0, &loaded);
+  assert!(!restarted.global("a", "old-site"));
+}
+
+#[test]
+fn zero_cost_transaction_remains_manual_and_diagnostic_never_exposes_raw_data() {
+  let raw = json!({"approval_id":"private-card-id","session_id":"private-session","status":"pending","approval_type":"order_confirmation",
+ "order":{"merchant":"PrivateMerchantName","total":0,"currency":"CNY","fees":0,"recipient":"PrivateAddress","password":"secret-pass"},
+ "description":"secret item name","decision_options":["allow_once"],"metadata":{"token":"secret-token"}});
+  let s = card_snapshot(vec![raw]);
+  assert!(s.eligible.is_empty());
+  let shape = s.manual_shapes.join("\n");
+  assert!(
+    shape.contains("order.total=number:zero")
+      && shape.contains("order.currency=currency:CNY")
+      && shape.contains("order.fees=number:zero")
+  );
+  for secret in [
+    "private-card-id",
+    "private-session",
+    "PrivateMerchantName",
+    "PrivateAddress",
+    "secret-pass",
+    "secret item name",
+    "secret-token",
+  ] {
+    assert!(!shape.contains(secret), "{secret}")
+  }
 }

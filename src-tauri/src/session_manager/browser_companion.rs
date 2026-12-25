@@ -296,6 +296,8 @@ impl SessionManager {
           &cookie_header,
           None,
           &self.auto_approve,
+          &self.approval_dispatch,
+          &key.uuid,
           true,
           initial,
           progress_tx,

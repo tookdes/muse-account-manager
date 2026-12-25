@@ -43,14 +43,15 @@ struct Store {
   settings: Settings,
 }
 struct Inner {
-  legacy_approval_used_this_run: bool,
   app_data_dir: PathBuf,
   chat_rule_config: chat_rules::Config,
   chat_rule_status: HashMap<String, String>,
+  chat_rule_diagnostics: HashMap<String, Vec<String>>,
   chat_rules_error: Option<String>,
   store: Store,
 }
 struct SessionManager {
+  approval_dispatch: std::sync::Mutex<chat_rules::ApprovalDispatch>,
   inner: tokio::sync::Mutex<Inner>,
 }
 impl SessionManager {
@@ -144,6 +145,7 @@ pub mod protocol_muse {
   }
 }
 mod worker {
+  use chat_rules::{Action, KeywordReply};
   include!("../../../src-tauri/src/session_manager/chat_automation.rs");
   #[tokio::test]
   async fn poll_exact_account_two_chats_ignore_echo_survive_partial_failure() {
@@ -157,11 +159,12 @@ mod worker {
     }
     let _tmp = Tmp(dir.clone());
     let m = SessionManager {
+      approval_dispatch: std::sync::Mutex::new(chat_rules::ApprovalDispatch::default()),
       inner: tokio::sync::Mutex::new(Inner {
-        legacy_approval_used_this_run: false,
         app_data_dir: dir,
         chat_rule_config: Config::default(),
         chat_rule_status: HashMap::new(),
+        chat_rule_diagnostics: HashMap::new(),
         chat_rules_error: None,
         store: Store {
           settings: Settings {
@@ -312,11 +315,12 @@ mod worker {
     let dir = std::env::temp_dir().join(format!("muse-site-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let m = SessionManager {
+      approval_dispatch: std::sync::Mutex::new(chat_rules::ApprovalDispatch::default()),
       inner: tokio::sync::Mutex::new(Inner {
-        legacy_approval_used_this_run: false,
         app_data_dir: dir.clone(),
         chat_rule_config: Config::default(),
         chat_rule_status: HashMap::new(),
+        chat_rule_diagnostics: HashMap::new(),
         chat_rules_error: None,
         store: Store {
           settings: Settings {
@@ -404,54 +408,95 @@ mod worker {
     assert_eq!(W.with(|w| w.borrow().opens), 4);
   }
   #[tokio::test]
-  async fn existing_global_blocks_scoped_arming() {
+  async fn global_and_scoped_reply_approval_coexist_and_claim_once() {
+    let dir = std::env::temp_dir().join(format!("muse-coexist-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
     let m = SessionManager {
+      approval_dispatch: std::sync::Mutex::new(chat_rules::ApprovalDispatch::default()),
       inner: tokio::sync::Mutex::new(Inner {
-        legacy_approval_used_this_run: false,
-        app_data_dir: PathBuf::new(),
+        app_data_dir: dir.clone(),
         chat_rule_config: Config::default(),
         chat_rule_status: HashMap::new(),
+        chat_rule_diagnostics: HashMap::new(),
         chat_rules_error: None,
         store: Store {
           settings: Settings { auto_approve: true },
-          accounts: vec![],
+          accounts: vec![Account {
+            uuid: "a".into(),
+            provider_id: ProviderId,
+            auth_state: AuthState::Authenticated,
+          }],
         },
       }),
     };
-    let r = Rule {
+    let rule = Rule {
       id: "r".into(),
       account: "a".into(),
-      sessions: vec!["s".into()],
+      sessions: vec!["main".into(), "side".into()],
       enabled: true,
-      action: Action::Site {
-        host: "shop.example".into(),
+      action: Action::Conversation {
+        reply: Some(KeywordReply {
+          contains: "A".into(),
+          text: "B".into(),
+        }),
+        approve: true,
       },
     };
-    assert!(m
-      .rule_save(vec![r], 0)
+    let view = m.rule_save(vec![rule], 0).await.unwrap();
+    assert!(view.global_approve);
+    let c = view.config;
+    let msg = |seq, role: &str, text: &str| json!({"seq":seq,"message_id":format!("m{seq}"),"status":"done","role":role,"text":text});
+    W.with(|w| {
+      for sid in ["main", "side"] {
+        w.borrow_mut().history.insert(
+          ("a".into(), sid.into()),
+          json!([msg(1, "assistant", "old")]),
+        );
+      }
+    });
+    let mut cur = HashMap::new();
+    let mut transport = RuleTransport::default();
+    m.rule_poll(&AppHandle, &c, "a", &mut cur, &mut transport)
       .await
-      .err()
+      .unwrap();
+    assert!(m
+      .approval_dispatch
+      .lock()
       .unwrap()
-      .contains("全局"));
+      .global("a", "already-global"));
+    let card = |id: &str, sid: &str, tool: &str| json!({"approval_id":id,"session_id":sid,"approval_type":"tool_consent","tool_name":tool,"status":"pending","decision_options":["allow_once"]});
+    W.with(|w| {
+      let mut w = w.borrow_mut();
+      w.history.insert(
+        ("a".into(), "main".into()),
+        json!([msg(1, "assistant", "old"), msg(2, "assistant", "A")]),
+      );
+      w.cards = json!([
+        card("already-global", "main", "read_file"),
+        card("new", "side", "list_files"),
+        card("foreign", "unavailable", "read_file"),
+        card("payment", "main", "payment_checkout")
+      ]);
+    });
+    m.rule_poll(&AppHandle, &c, "a", &mut cur, &mut transport)
+      .await
+      .unwrap();
+    assert_eq!(
+      W.with(|w| w.borrow().sent.clone()),
+      vec![("a".into(), "main".into(), "B".into())]
+    );
+    assert_eq!(
+      W.with(|w| w.borrow().approved.clone()),
+      vec![("a".into(), "new".into())]
+    );
+    assert!(!m.approval_dispatch.lock().unwrap().global("a", "new"));
     {
-      let mut l = m.inner.lock().await;
-      l.store.settings.auto_approve = false;
-      l.legacy_approval_used_this_run = true;
+      m.inner.lock().await.store.settings.auto_approve = false;
     }
-    let r = Rule {
-      id: "r".into(),
-      account: "a".into(),
-      sessions: vec!["s".into()],
-      enabled: true,
-      action: Action::Site {
-        host: "shop.example".into(),
-      },
-    };
-    assert!(m
-      .rule_save(vec![r], 0)
+    m.rule_poll(&AppHandle, &c, "a", &mut cur, &mut transport)
       .await
-      .err()
-      .unwrap()
-      .contains("完全退出"));
+      .unwrap();
+    assert_eq!(W.with(|w| w.borrow().approved.len()), 1);
+    std::fs::remove_dir_all(dir).unwrap();
   }
 }
