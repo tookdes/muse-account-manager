@@ -73,6 +73,7 @@ try:
                 page.locator('[data-mr-sid="side-b"]').check()
                 assert not page.locator("#mr-reply").is_checked() and not page.locator("#mr-approve").is_checked()
                 page.locator("#mr-reply").check()
+                assert not page.locator("#mr-manual-rearm").is_checked()
                 page.locator("#mr-needle").fill("A")
                 page.locator("#mr-text").fill(" B ! ")
                 assert not page.locator("#mr-enabled").is_checked()
@@ -85,13 +86,14 @@ try:
                 page.locator("#mr-edit-0").click()
                 assert page.locator("#mr-reply").is_checked()
                 assert not page.locator("#mr-approve").is_checked()
+                page.locator("#mr-manual-rearm").check()
                 page.locator("#mr-approve").check()
                 assert not page.locator("#mr-host").count()
                 assert page.locator("#mr-reply").is_checked()
                 page.locator("#mr-save").click()
                 page.wait_for_function("window.calls.filter(([k])=>k==='save_muse_chat_rules').length===2")
                 saved=page.evaluate("window.calls.filter(([k])=>k==='save_muse_chat_rules').at(-1)[1].rules[0]")
-                assert saved["enabled"] and saved["action"]=={"kind":"conversation","reply":{"contains":"A","text":" B ! "},"approve":True}
+                assert saved["enabled"] and saved["manualRearm"] and saved["action"]=={"kind":"conversation","reply":{"contains":"A","text":" B ! "},"approve":True}
                 page.locator("#modal-cancel-btn").click()
                 assert page.locator("#open-muse-chat-rules").is_visible()
                 assert not page.locator("#modal-auto-approve-checkbox").is_checked()

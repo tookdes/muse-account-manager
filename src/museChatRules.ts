@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AccountRecord } from "./types";
 type KeywordReply={contains:string;text:string};
 type Action = {kind:"reply";contains:string;text:string}|{kind:"site";host:string}|{kind:"conversation";reply:KeywordReply|null;approve:boolean};
-type Rule = {id:string;account:string;sessions:string[];enabled:boolean;action:Action};
+type Rule = {id:string;account:string;sessions:string[];enabled:boolean;manualRearm?:boolean;action:Action};
 type Session = {id:string;title:string;primary:boolean};
 type View={config:{version:number;rules:Rule[]};status:Record<string,string>;global_approve?:boolean;diagnostics?:Record<string,string[]>};
 const esc=(s:string)=>s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]!));
@@ -10,7 +10,7 @@ const button=(id:string,label:string,disabled=false)=>'<button type="button" cla
 export class RuleEditor{
   private account:string; private rows:Session[]=[]; private generation=0; private view:View|null=null;
   private ready=false;private saving=false; private message="";private loading=false;private dirty=false;
-  private editId="";private sids=new Set<string>();private replyOn=false;private approveOn=false;private legacyHost="";
+  private editId="";private sids=new Set<string>();private replyOn=false;private approveOn=false;private manualRearm=false;private legacyHost="";
   private needle="";private text="";private enabled=false;
   constructor(private accounts:AccountRecord[],private draw:()=>void){
     this.accounts=accounts.filter(a=>a.providerId==="muse");this.account=this.accounts[0]?.uuid||"";
@@ -26,7 +26,7 @@ export class RuleEditor{
     catch(e){if(gen===this.generation)this.message=String(e)}
     finally{if(gen===this.generation){this.loading=false;this.draw()}}
   }
-  private reset(){this.editId="";this.sids.clear();this.needle="";this.text="";this.legacyHost="";this.replyOn=false;this.approveOn=false;this.enabled=false;this.dirty=false}
+  private reset(){this.editId="";this.sids.clear();this.needle="";this.text="";this.legacyHost="";this.replyOn=false;this.approveOn=false;this.manualRearm=false;this.enabled=false;this.dirty=false}
   private async persist(rules:Rule[]){
     if(!this.view||this.saving)return;this.saving=true;this.message="";this.draw();
     try{this.view=await invoke<View>("save_muse_chat_rules",{rules,version:this.view.config.version});this.reset();this.message="已保存，已启用的规则将从新消息开始监听。"}
@@ -56,7 +56,7 @@ export class RuleEditor{
       (!this.rows.length?'<small>'+(this.loading?"正在读取会话…":"未读到会话，不会默认选择主聊天。")+'</small>':'')+'</div>'+
       (this.legacyHost?'<p class="modal-hint">旧版授权：'+esc(this.legacyHost)+'。不勾选新动作便保留旧规则；勾选后以新动作替换，绝不会自动扩大授权。</p>':'')+
       '<label><input type="checkbox" id="mr-reply"'+checked(this.replyOn)+'/> 自动回复</label>'+
-      (this.replyOn?'<label>消息包含 <input id="mr-needle" value="'+esc(this.needle)+'" maxlength="512"/></label><label>原样回复 <textarea id="mr-text" rows="2">'+esc(this.text)+'</textarea></label><small>区分大小写。每个聊天自动回复一次后，收到新的人工消息才能再次触发。</small>':'')+
+      (this.replyOn?'<label>消息包含 <input id="mr-needle" value="'+esc(this.needle)+'" maxlength="512"/></label><label>原样回复 <textarea id="mr-text" rows="2">'+esc(this.text)+'</textarea></label><small>区分大小写。同一消息只回一次。默认同一聊天无人插话时，5 分钟最多回一次、每小时最多 4 次；冷却期间的消息不补发。</small><label><input type="checkbox" id="mr-manual-rearm"'+checked(this.manualRearm)+'/> 每次必须等我发言才再次自动回复</label>':'')+
       '<label><input type="checkbox" id="mr-approve"'+checked(this.approveOn)+'/> 自动审批</label>'+
       '<small>适用于协议能明确识别的普通只读操作及单次允许卡片，不需要填写域名。下单、支付、凭据、上传/写入删除或无法识别的内联卡片仍由你确认。</small>'+
       '<label><input type="checkbox" id="mr-enabled"'+checked(this.enabled)+'/> 启用这条规则</label></fieldset>'+
@@ -70,18 +70,19 @@ export class RuleEditor{
     el<HTMLSelectElement>("mr-account")?.addEventListener("change",e=>{const s=e.target as HTMLSelectElement;if(!discard()){s.value=this.account;return}this.account=s.value;this.reset();void this.sessions()});
     click("mr-refresh",()=>{if(discard()){this.reset();void this.open()}});click("mr-clear",()=>{this.reset();this.draw()});
     rs.forEach((r,i)=>{
-      click("mr-edit-"+i,()=>{if(!discard())return;this.reset();this.editId=r.id;this.sids=new Set(r.sessions);this.enabled=r.enabled;if(r.action.kind==="site"){this.legacyHost=r.action.host}else{const reply=r.action.kind==="reply"?r.action:r.action.reply;this.replyOn=!!reply;if(reply){this.needle=reply.contains;this.text=reply.text}this.approveOn=r.action.kind==="conversation"&&r.action.approve}this.draw()});
+      click("mr-edit-"+i,()=>{if(!discard())return;this.reset();this.editId=r.id;this.sids=new Set(r.sessions);this.enabled=r.enabled;this.manualRearm=r.manualRearm===true;if(r.action.kind==="site"){this.legacyHost=r.action.host}else{const reply=r.action.kind==="reply"?r.action:r.action.reply;this.replyOn=!!reply;if(reply){this.needle=reply.contains;this.text=reply.text}this.approveOn=r.action.kind==="conversation"&&r.action.approve}this.draw()});
       click("mr-del-"+i,()=>{if(this.view&&window.confirm("删除这条规则？"))void this.persist(this.view.config.rules.filter(o=>o.id!==r.id))});
     });
     document.querySelectorAll<HTMLInputElement>("[data-mr-sid]").forEach(input=>input.addEventListener("change",()=>{const id=input.dataset.mrSid!;if(input.checked)this.sids.add(id);else this.sids.delete(id);this.dirty=true}));
     el<HTMLInputElement>("mr-reply")?.addEventListener("change",e=>{this.replyOn=(e.target as HTMLInputElement).checked;this.dirty=true;this.draw()});
     el<HTMLInputElement>("mr-approve")?.addEventListener("change",e=>{this.approveOn=(e.target as HTMLInputElement).checked;this.dirty=true;this.draw()});
     for(const [id,k] of [["mr-needle","needle"],["mr-text","text"]] as const){el<HTMLInputElement>(id)?.addEventListener("input",e=>{this[k]=(e.target as HTMLInputElement).value;this.dirty=true})}
+    el<HTMLInputElement>("mr-manual-rearm")?.addEventListener("change",e=>{this.manualRearm=(e.target as HTMLInputElement).checked;this.dirty=true});
     el<HTMLInputElement>("mr-enabled")?.addEventListener("change",e=>{this.enabled=(e.target as HTMLInputElement).checked;this.dirty=true});
     click("mr-save",()=>{if(!this.view||!this.account)return;
       if(!this.sids.size||(!this.replyOn&&!this.approveOn&&!this.legacyHost)||(this.replyOn&&(!this.needle.trim()||!this.text.trim()))){this.message="请选择会话和动作，并填全回复参数。";this.draw();return}
       const action:Action=!this.replyOn&&!this.approveOn?{kind:"site",host:this.legacyHost}:this.replyOn&&!this.approveOn?{kind:"reply",contains:this.needle,text:this.text}:{kind:"conversation",reply:this.replyOn?{contains:this.needle,text:this.text}:null,approve:this.approveOn};
-      const id=this.editId||crypto.randomUUID();const r={id,account:this.account,sessions:[...this.sids],enabled:this.enabled,action};
+      const id=this.editId||crypto.randomUUID();const r={id,account:this.account,sessions:[...this.sids],enabled:this.enabled,manualRearm:this.replyOn && this.manualRearm,action};
       const old=this.view.config.rules;void this.persist(this.editId?old.map(o=>o.id===id?r:o):[...old,r]);
     });
   }

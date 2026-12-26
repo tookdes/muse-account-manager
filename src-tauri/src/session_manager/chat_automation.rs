@@ -161,7 +161,7 @@ impl SessionManager {
     sid: &str,
     kind: &str,
     id: &str,
-    reply: Option<(&str, &str)>,
+    reply: Option<(&str, &str, bool)>,
   ) -> Result<bool, String> {
     // Serialize config changes, account deletion and the durable claim. Only dispatched requests cannot be recalled.
     let l = self.inner.lock().await;
@@ -213,8 +213,8 @@ impl SessionManager {
     }
     // Re-check concrete IDs on this authenticated account. Some servers fall back
     // to their main room for an unknown/deleted SID; never dispatch into that fallback.
-    let listed: BTreeSet<String> = match client.sessions().await {
-      Ok(rows) => rows.into_iter().map(|s| s.id).collect(),
+    let listed: std::collections::BTreeMap<String, String> = match client.sessions().await {
+      Ok(rows) => rows.into_iter().map(|s| (s.id, s.title)).collect(),
       Err(e) => {
         transport.disconnected(cur);
         return Err(e);
@@ -222,7 +222,7 @@ impl SessionManager {
     };
     let mut count = 0u32;
     let mut missed = 0u32;
-    let mut waiting = 0u32;
+    let mut waiting = Vec::new();
     let mut transport_failed = false;
     let ids: BTreeSet<&String> = c
       .rules
@@ -250,7 +250,7 @@ impl SessionManager {
       None
     };
     for sid in ids {
-      if !listed.contains(sid) {
+      if !listed.contains_key(sid) {
         cur.remove(sid);
         missed += 1;
         continue;
@@ -282,16 +282,23 @@ impl SessionManager {
                 r.action
                   .reply()
                   .filter(|(contains, _)| e.text.contains(contains))
-                  .map(|(_, text)| text.to_string())
+                  .map(|(_, text)| (text.to_string(), r.manual_rearm))
               }) {
                 proposed = Some((e.ids[0].clone(), text));
               }
             }
           }
-          if let Some((event, text)) = proposed {
+          if let Some((event, (text, manual))) = proposed {
             let node = Uuid::new_v4().to_string();
             if self
-              .rule_claim(c, account, sid, "reply", &event, Some((&node, &text)))
+              .rule_claim(
+                c,
+                account,
+                sid,
+                "reply",
+                &event,
+                Some((&node, &text, manual)),
+              )
               .await?
             {
               if client.reply(sid, &node, &text).await.is_ok() {
@@ -308,8 +315,26 @@ impl SessionManager {
           missed += 1;
         }
         let dir = self.app_data_dir().await;
-        if chat_rules::fenced(&chat_rules::db(&dir)?, account, sid)? {
-          waiting += 1;
+        let db = chat_rules::db(&dir)?;
+        if chat_rules::fenced(&db, account, sid)? {
+          let label = &listed[sid];
+          let seconds = chat_rules::wait_seconds(&db, account, sid)?;
+          if c
+            .selected(account, sid)
+            .any(|r| r.action.reply().is_some() && !r.manual_rearm)
+            && seconds > 0
+          {
+            waiting.push(format!(
+              "「{label}」回复冷却 {} 分钟",
+              seconds.saturating_add(59) / 60
+            ));
+          }
+          if c
+            .selected(account, sid)
+            .any(|r| r.action.reply().is_some() && r.manual_rearm)
+          {
+            waiting.push(format!("「{label}」手动模式等待新的人工消息"));
+          }
         }
       }
       if let Some(all) = &approvals {
@@ -357,10 +382,9 @@ impl SessionManager {
         all.pending_count, all.manual_count
       ));
     }
-    if waiting > 0 {
-      status.push_str(&format!(
-        "；{waiting} 个聊天等待新的人工消息后才能再次自动回复"
-      ));
+    if !waiting.is_empty() {
+      status.push_str("；");
+      status.push_str(&waiting.join("、"));
     }
     Ok(status)
   }

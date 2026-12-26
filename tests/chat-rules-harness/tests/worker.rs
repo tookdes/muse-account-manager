@@ -81,6 +81,7 @@ pub struct Wire {
   history: HashMap<(String, String), Value>,
   sent: Vec<(String, String, String)>,
   opens: usize,
+  reply_uncertain: bool,
   cards_fail: bool,
   cards: Value,
   approved: Vec<(String, String)>,
@@ -139,6 +140,9 @@ pub mod protocol_muse {
             .sent
             .push((self.0.clone(), sid.into(), text.into()))
         });
+        if W.with(|w| w.borrow().reply_uncertain) {
+          return Err("simulated lost acknowledgement".into());
+        }
         Ok(())
       }
     }
@@ -179,6 +183,7 @@ mod worker {
       }),
     };
     let mut rule = Rule {
+      manual_rearm: false,
       id: "r".into(),
       account: "a".into(),
       sessions: vec![
@@ -263,7 +268,7 @@ mod worker {
       .rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
       .unwrap();
-    assert!(status.contains("等待新的人工消息"));
+    assert!(status.contains("「main」回复冷却"));
     assert_eq!(W.with(|w| w.borrow().sent.len()), 2);
     set(
       "a",
@@ -298,6 +303,56 @@ mod worker {
       .await
       .unwrap();
     assert_eq!(W.with(|w| w.borrow().sent.len()), 3);
+    // A scheduled push with the SAME text on a later day is independent. No
+    // human message is injected. Lose its ACK, restart, don't repeat, and still
+    // serve the next day's distinct event exactly once.
+    let dir = m.app_data_dir().await;
+    let age = || {
+      chat_rules::db(&dir)
+        .unwrap()
+        .execute("UPDATE reply_windows SET reserved_at=reserved_at-86401", [])
+        .unwrap()
+    };
+    age();
+    let periodic = msg(10, "assistant", "A 【请点一下】");
+    set(
+      "a",
+      "main",
+      json!([msg(9, "assistant", "never mind"), periodic]),
+    );
+    W.with(|w| w.borrow_mut().reply_uncertain = true);
+    let st = m
+      .rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
+    assert!(st.contains("未确认"));
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 4);
+    W.with(|w| w.borrow_mut().reply_uncertain = false);
+    age();
+    cursor.clear();
+    transport = RuleTransport::default();
+    m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap(); // restart baseline
+    let mut replay = periodic.clone();
+    replay["seq"] = json!(11);
+    set("a", "main", json!([periodic, replay]));
+    m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 4);
+    set(
+      "a",
+      "main",
+      json!([replay, msg(12, "assistant", "A 【请点一下】")]),
+    );
+    m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
+    m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
+      .await
+      .unwrap();
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 5);
     // Saving a new config invalidates the old worker's ability to dispatch even in-flight.
     m.rule_save(vec![], c.version).await.unwrap();
     set(
@@ -308,7 +363,7 @@ mod worker {
     m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
       .unwrap();
-    assert_eq!(W.with(|w| w.borrow().sent.len()), 3);
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 5);
   }
   #[tokio::test]
   async fn failing_unrelated_chat_and_planned_rotation_do_not_starve_site_rules() {
@@ -335,6 +390,7 @@ mod worker {
       }),
     };
     let mut r = Rule {
+      manual_rearm: false,
       id: "site".into(),
       enabled: true,
       account: "a".into(),
@@ -430,6 +486,7 @@ mod worker {
       }),
     };
     let rule = Rule {
+      manual_rearm: false,
       id: "r".into(),
       account: "a".into(),
       sessions: vec!["main".into(), "side".into()],

@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 fn rule() -> Rule {
   Rule {
+    manual_rearm: false,
     id: "r1".into(),
     account: "a".into(),
     sessions: vec!["main".into(), "side1".into()],
@@ -125,7 +126,7 @@ fn account_chat_scoped_ledger_survives_reopen_and_cas() {
       s,
       "reply",
       ev,
-      Some(("node", txt)),
+      Some(("node", txt, false)),
     )
     .unwrap()
   };
@@ -146,7 +147,11 @@ fn account_chat_scoped_ledger_survives_reopen_and_cas() {
   assert!(!act("a", "main", "m2", "X"));
   human(&db(&t.0).unwrap(), "a", "main", &["genuine-human"], "go on").unwrap();
   assert!(!act("a", "main", "m", "B"));
-  assert!(act("a", "main", "m2", "X"));
+  assert!(
+    !act("a", "main", "m2", "X"),
+    "old suppressed event never replays"
+  );
+  assert!(act("a", "main", "m3", "X"));
   let c2 = Config {
     version: 2,
     rules: vec![],
@@ -531,4 +536,67 @@ fn zero_cost_transaction_remains_manual_and_diagnostic_never_exposes_raw_data() 
   ] {
     assert!(!shape.contains(secret), "{secret}")
   }
+}
+
+#[test]
+fn periodic_cooldown_burst_and_manual_opt_in_are_durable() {
+  let t = temp();
+  let c = Config {
+    version: 1,
+    rules: vec![rule()],
+  };
+  save(&t.0, &c, 0).unwrap();
+  let mut d = db(&t.0).unwrap();
+  let claim_reply = |d: &mut rusqlite::Connection, event: &str, strict| {
+    claim(
+      d,
+      &c,
+      "a",
+      "main",
+      "reply",
+      event,
+      Some(("node", "点", strict)),
+    )
+    .unwrap()
+  };
+  for i in 0..4 {
+    assert!(claim_reply(&mut d, &format!("periodic-{i}"), false));
+    assert!(!claim_reply(&mut d, &format!("chain-{i}"), false));
+    d.execute("UPDATE reply_windows SET reserved_at=reserved_at-310", [])
+      .unwrap();
+  }
+  assert!(
+    !claim_reply(&mut d, "capped", false),
+    "max four unattended attempts per rolling hour"
+  );
+  d.execute("UPDATE reply_windows SET reserved_at=reserved_at-3601", [])
+    .unwrap();
+  assert!(
+    !claim_reply(&mut d, "manual", true),
+    "strict mode does not time out"
+  );
+  drop(d);
+  let mut d = db(&t.0).unwrap();
+  assert!(!claim_reply(&mut d, "periodic-0", false));
+  assert!(
+    !claim_reply(&mut d, "capped", false),
+    "do not queue suppressed matches"
+  );
+  assert!(claim_reply(&mut d, "new-day", false));
+}
+
+#[test]
+fn legacy_fences_get_one_cooldown_not_permanent_lock_or_replay() {
+  let t = temp();
+  let d = rusqlite::Connection::open(t.0.join("muse-chat-rules.db")).unwrap();
+  d.execute_batch("CREATE TABLE fences(account TEXT NOT NULL,sid TEXT NOT NULL,node TEXT NOT NULL,fingerprint TEXT NOT NULL,PRIMARY KEY(account,sid));INSERT INTO fences VALUES('a','main','old','fp')").unwrap();
+  drop(d);
+  let d = db(&t.0).unwrap();
+  assert!(wait_seconds(&d, "a", "main").unwrap() > 0);
+  d.execute("UPDATE reply_windows SET reserved_at=reserved_at-301", [])
+    .unwrap();
+  drop(d);
+  assert_eq!(wait_seconds(&db(&t.0).unwrap(), "a", "main").unwrap(), 0);
+  let r:Rule=serde_json::from_value(json!({"id":"r","enabled":true,"account":"a","sessions":["main"],"action":{"kind":"reply","contains":"请点一下","text":"点"}})).unwrap();
+  assert!(!r.manual_rearm, "deployed configs require no re-save");
 }

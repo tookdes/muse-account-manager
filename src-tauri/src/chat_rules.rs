@@ -55,7 +55,12 @@ pub struct Rule {
   pub enabled: bool,
   pub account: String,
   pub sessions: Vec<String>,
+  #[serde(default, skip_serializing_if = "is_false")]
+  pub manual_rearm: bool,
   pub action: Action,
+}
+fn is_false(v: &bool) -> bool {
+  !*v
 }
 pub fn valid_id(s: &str) -> bool {
   !s.is_empty()
@@ -190,7 +195,15 @@ pub fn db(dir: &Path) -> Result<Connection, String> {
   let c = Connection::open(dir.join("muse-chat-rules.db")).map_err(|e| e.to_string())?;
   c.execute_batch("CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, rules TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS claims(account TEXT NOT NULL,sid TEXT NOT NULL,kind TEXT NOT NULL,event TEXT NOT NULL,PRIMARY KEY(account,sid,kind,event));
-    CREATE TABLE IF NOT EXISTS fences(account TEXT NOT NULL,sid TEXT NOT NULL,node TEXT NOT NULL,fingerprint TEXT NOT NULL,PRIMARY KEY(account,sid));").map_err(|e|e.to_string())?;
+    CREATE TABLE IF NOT EXISTS fences(account TEXT NOT NULL,sid TEXT NOT NULL,node TEXT NOT NULL,fingerprint TEXT NOT NULL,PRIMARY KEY(account,sid));
+    CREATE TABLE IF NOT EXISTS reply_windows(account TEXT NOT NULL,sid TEXT NOT NULL,event TEXT NOT NULL,reserved_at INTEGER NOT NULL,PRIMARY KEY(account,sid,event));
+    CREATE INDEX IF NOT EXISTS reply_window_time ON reply_windows(account,sid,reserved_at DESC);").map_err(|e|e.to_string())?;
+  if !c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_window_migrated')", [], |r| r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
+    c.execute_batch("BEGIN IMMEDIATE;
+      INSERT OR IGNORE INTO reply_windows(account,sid,event,reserved_at) SELECT account,sid,'',unixepoch() FROM fences;
+      CREATE TABLE IF NOT EXISTS reply_window_migrated(v INTEGER);
+      COMMIT;").map_err(|e|e.to_string())?;
+  }
   Ok(c)
 }
 pub fn load(dir: &Path) -> Result<Config, String> {
@@ -280,6 +293,16 @@ pub fn fenced(db: &Connection, account: &str, sid: &str) -> Result<bool, String>
   )
   .map_err(|e| e.to_string())
 }
+/// For an unattended chat allow one NEW matched event per 5 minutes, at most
+/// four reservations per rolling hour. Count attempts, not only ACKs (timeouts
+/// can mean the server accepted a send). Do not defer or retransmit old events.
+pub fn wait_seconds(db: &Connection, account: &str, sid: &str) -> Result<i64, String> {
+  db.query_row("SELECT max(0,
+      coalesce(max(reserved_at)+300-unixepoch(),0),
+      CASE WHEN count(*)>=4 THEN min(reserved_at)+3600-unixepoch() ELSE 0 END)
+    FROM (SELECT reserved_at FROM reply_windows WHERE account=? AND sid=? ORDER BY reserved_at DESC LIMIT 4)",
+    params![account,sid], |r|r.get(0)).map_err(|e|e.to_string())
+}
 /// Commit before dispatch. Ambiguous network results deliberately never retransmit.
 pub fn claim(
   db: &mut Connection,
@@ -288,24 +311,13 @@ pub fn claim(
   sid: &str,
   kind: &str,
   event: &str,
-  reply: Option<(&str, &str)>,
+  reply: Option<(&str, &str, bool)>,
 ) -> Result<bool, String> {
   let t = db.transaction().map_err(|e| e.to_string())?;
   let ver: u64 = t
     .query_row("SELECT version FROM config WHERE id=1", [], |r| r.get(0))
     .map_err(|e| e.to_string())?;
   if ver != c.version {
-    return Ok(false);
-  }
-  if reply.is_some()
-    && t
-      .query_row(
-        "SELECT EXISTS(SELECT 1 FROM fences WHERE account=? AND sid=?)",
-        params![account, sid],
-        |r| r.get::<_, bool>(0),
-      )
-      .map_err(|e| e.to_string())?
-  {
     return Ok(false);
   }
   if kind=="approval" && t.query_row(
@@ -321,7 +333,21 @@ pub fn claim(
   if n == 0 {
     return Ok(false);
   }
-  if let Some((node, txt)) = reply {
+  if let Some((_, _, manual_only)) = reply {
+    if fenced(&t, account, sid)? && (manual_only || wait_seconds(&t, account, sid)? > 0) {
+      t.commit().map_err(|e| e.to_string())?; // suppressed events must not later replay
+      return Ok(false);
+    }
+  }
+  if let Some((node, txt, _)) = reply {
+    t.execute(
+      "INSERT INTO reply_windows VALUES(?,?,?,unixepoch())",
+      params![account, sid, event],
+    )
+    .map_err(|e| e.to_string())?;
+    t.execute("DELETE FROM reply_windows WHERE account=?1 AND sid=?2 AND rowid NOT IN
+      (SELECT rowid FROM reply_windows WHERE account=?1 AND sid=?2 ORDER BY reserved_at DESC,rowid DESC LIMIT 4)",
+      params![account,sid]).map_err(|e|e.to_string())?;
     t.execute(
       "REPLACE INTO fences VALUES(?,?,?,?)",
       params![account, sid, node, fingerprint(txt)],
