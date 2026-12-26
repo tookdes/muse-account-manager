@@ -45,7 +45,7 @@ fixture = r"""
   window.calls = [];
   window.emitSnapshot = which => {
     const handler = callbacks.get(listeners.get("manager-state-changed"));
-    handler({event:"manager-state-changed",id:1,payload:structuredClone(which === "older" ? switching : settled)});
+    handler({event:"manager-state-changed",id:1,payload:which === "null" ? null : structuredClone(which === "older" ? switching : settled)});
   };
   window.__TAURI_INTERNALS__ = {
     metadata:{currentWebview:{label:"manager"},currentWindow:{label:"main"}},
@@ -92,6 +92,9 @@ try:
         assert page.locator(".wx-stage-title").inner_text() == "Account B"
         assert page.locator(".wx-stage-quota-pill").inner_text() == "quota 79"
         page.evaluate("window.emitSnapshot('older')")
+        assert page.locator(".wx-stage-quota-pill").inner_text() == "quota 79"
+        # Unexpected null event payloads must not replace valid manager state.
+        page.evaluate("window.emitSnapshot('null')")
         assert page.locator(".wx-stage-quota-pill").inner_text() == "quota 79"
         # Let the existing 80 ms startup layout sync finish first.
         page.wait_for_timeout(150)

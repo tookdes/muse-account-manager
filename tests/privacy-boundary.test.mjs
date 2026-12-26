@@ -34,3 +34,23 @@ test('unsupported Gemini browser credential collection and dormant IM transport 
  assert.doesNotMatch(read('src-tauri/src/protocol_gemini.rs'), /mod desktop_browser_login/);
  assert.equal(existsSync(resolve(root,'src-tauri/src/im_channel.rs')), false);
 });
+
+test('packaged app has no startup, timed or manual version check or updater entry point',()=>{
+ const core=files('src-tauri/src').filter(s=>s.endsWith('.rs')).map(read).join('\n')+'\n'+read('src-tauri/build.rs');
+ const front=files('src').filter(s=>/\.(?:ts|tsx|js)$/.test(s)&&!s.startsWith('src/locales/')).map(read).join('\n');
+ // Gist sync, ordinary downloads, and provider settings are not app release checks.
+ for(const source of [core,front]) {
+   for(const token of ['check_for_updates','check_app_update','download_and_install_update','apply_frontend_hot_update','/releases/latest','tauri_plugin_updater','@tauri-apps/plugin-updater','plugin:updater','forceUpdateRequired'])
+     assert.equal(source.includes(token),false,token);
+ }
+ for(const p of files('src-tauri/capabilities').filter(p=>p.endsWith('.json'))) {
+   for(const entry of JSON.parse(read(p)).permissions??[]) {
+     if(typeof entry==='string') assert.doesNotMatch(entry,/^(?:updater:|allow-(?:check-for-updates|check-app-update|install-update|download-and-install-update))/);
+   }
+ }
+ for(const p of ['src-tauri/Cargo.toml','src-tauri/Cargo.lock','package.json','package-lock.json'])
+   assert.doesNotMatch(read(p),/tauri-plugin-updater|@tauri-apps\/plugin-updater/);
+ const config=JSON.parse(read('src-tauri/tauri.conf.json'));
+ assert.equal(config.plugins?.updater,undefined);
+ assert.notEqual(config.bundle?.createUpdaterArtifacts,true);
+});

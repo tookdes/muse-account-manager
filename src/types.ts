@@ -854,41 +854,11 @@ export interface ManagerSnapshot {
   cloudAccount?: CloudAccountSnapshot;
 }
 
-export interface UpdateCheckResult {
-  currentVersion: string;
-  latestVersion: string;
-  hasUpdate: boolean;
-  releaseNotes: string;
-  pubDate: string | null;
-  downloadUrl: string | null;
-  sha256: string | null;
-  filename: string | null;
-  size: number | null;
-  releasePageUrl: string;
-  minSupportedVersion?: string | null;
-  minVersionEnforceAtMs?: number | null;
-  minVersionNotice?: string | null;
-  forceUpdateRequired?: boolean;
-  graceUpdateRequired?: boolean;
-  hotUpdateAvailable?: boolean;
-  hotUpdateVersion?: string | null;
-  hotUpdateNotes?: string | null;
-  hotUpdateChangedFiles?: number;
-  hotUpdateTotalFiles?: number;
-  hotUpdateChangedBytes?: number;
-  activeHotVersion?: string | null;
-}
-
 export interface UpdateProgressEvent {
   stage: string;
   downloaded: number;
   total: number | null;
   percent: number | null;
-  message: string;
-}
-
-export interface InstallUpdateOutcome {
-  status: string;
   message: string;
 }
 

@@ -126,7 +126,7 @@ fn account_chat_scoped_ledger_survives_reopen_and_cas() {
       s,
       "reply",
       ev,
-      Some(("node", txt, false)),
+      Some(("node", txt, true)),
     )
     .unwrap()
   };
@@ -539,7 +539,7 @@ fn zero_cost_transaction_remains_manual_and_diagnostic_never_exposes_raw_data() 
 }
 
 #[test]
-fn periodic_cooldown_burst_and_manual_opt_in_are_durable() {
+fn every_distinct_reply_is_immediate_and_manual_opt_in_is_durable() {
   let t = temp();
   let c = Config {
     version: 1,
@@ -559,44 +559,84 @@ fn periodic_cooldown_burst_and_manual_opt_in_are_durable() {
     )
     .unwrap()
   };
-  for i in 0..4 {
-    assert!(claim_reply(&mut d, &format!("periodic-{i}"), false));
-    assert!(!claim_reply(&mut d, &format!("chain-{i}"), false));
-    d.execute("UPDATE reply_windows SET reserved_at=reserved_at-310", [])
-      .unwrap();
+  // No clock manipulation or human interruption: all distinct IDs are new.
+  for i in 0..12 {
+    let id = format!("periodic-{i}");
+    assert!(claim_reply(&mut d, &id, false));
+    assert!(
+      !claim_reply(&mut d, &id, false),
+      "same ID is never repeated"
+    );
   }
-  assert!(
-    !claim_reply(&mut d, "capped", false),
-    "max four unattended attempts per rolling hour"
-  );
-  d.execute("UPDATE reply_windows SET reserved_at=reserved_at-3601", [])
-    .unwrap();
-  assert!(
-    !claim_reply(&mut d, "manual", true),
-    "strict mode does not time out"
-  );
+  assert!(!claim_reply(&mut d, "manual", true));
   drop(d);
   let mut d = db(&t.0).unwrap();
   assert!(!claim_reply(&mut d, "periodic-0", false));
   assert!(
-    !claim_reply(&mut d, "capped", false),
+    !claim_reply(&mut d, "manual", false),
     "do not queue suppressed matches"
   );
-  assert!(claim_reply(&mut d, "new-day", false));
+  assert!(claim_reply(&mut d, "new-event", false));
+  human(&d, "a", "main", &["human"], "continue").unwrap();
+  assert!(claim_reply(&mut d, "new-manual", true));
 }
 
 #[test]
-fn legacy_fences_get_one_cooldown_not_permanent_lock_or_replay() {
+fn legacy_time_windows_and_fences_do_not_limit_default_rules() {
   let t = temp();
-  let d = rusqlite::Connection::open(t.0.join("muse-chat-rules.db")).unwrap();
-  d.execute_batch("CREATE TABLE fences(account TEXT NOT NULL,sid TEXT NOT NULL,node TEXT NOT NULL,fingerprint TEXT NOT NULL,PRIMARY KEY(account,sid));INSERT INTO fences VALUES('a','main','old','fp')").unwrap();
-  drop(d);
-  let d = db(&t.0).unwrap();
-  assert!(wait_seconds(&d, "a", "main").unwrap() > 0);
-  d.execute("UPDATE reply_windows SET reserved_at=reserved_at-301", [])
-    .unwrap();
-  drop(d);
-  assert_eq!(wait_seconds(&db(&t.0).unwrap(), "a", "main").unwrap(), 0);
   let r:Rule=serde_json::from_value(json!({"id":"r","enabled":true,"account":"a","sessions":["main"],"action":{"kind":"reply","contains":"请点一下","text":"点"}})).unwrap();
   assert!(!r.manual_rearm, "deployed configs require no re-save");
+  let c = Config {
+    version: 1,
+    rules: vec![r],
+  };
+  save(&t.0, &c, 0).unwrap();
+  let mut d = db(&t.0).unwrap();
+  // Model a previous release's active cooldown and pre-send reservation.
+  d.execute_batch("CREATE TABLE reply_windows(account TEXT NOT NULL,sid TEXT NOT NULL,event TEXT NOT NULL,reserved_at INTEGER NOT NULL,PRIMARY KEY(account,sid,event));
+    INSERT INTO reply_windows VALUES('a','main','old-msg',unixepoch());
+    CREATE TABLE reply_window_migrated(v INTEGER);
+    INSERT INTO fences VALUES('a','main','old','fp');
+    INSERT INTO claims VALUES('a','main','reply','old-msg');").unwrap();
+  assert!(!claim(
+    &mut d,
+    &c,
+    "a",
+    "main",
+    "reply",
+    "old-msg",
+    Some(("node", "点", false))
+  )
+  .unwrap());
+  assert!(claim(
+    &mut d,
+    &c,
+    "a",
+    "main",
+    "reply",
+    "fresh",
+    Some(("node", "点", false))
+  )
+  .unwrap());
+  assert!(claim(
+    &mut d,
+    &c,
+    "a",
+    "main",
+    "reply",
+    "fresh-2",
+    Some(("node", "点", false))
+  )
+  .unwrap());
+  assert!(!claim(
+    &mut d,
+    &c,
+    "a",
+    "main",
+    "reply",
+    "strict",
+    Some(("node", "点", true))
+  )
+  .unwrap());
+  assert_eq!(load(&t.0).unwrap().version, 1);
 }

@@ -56,7 +56,7 @@ export class RuleEditor{
       (!this.rows.length?'<small>'+(this.loading?"正在读取会话…":"未读到会话，不会默认选择主聊天。")+'</small>':'')+'</div>'+
       (this.legacyHost?'<p class="modal-hint">旧版授权：'+esc(this.legacyHost)+'。不勾选新动作便保留旧规则；勾选后以新动作替换，绝不会自动扩大授权。</p>':'')+
       '<label><input type="checkbox" id="mr-reply"'+checked(this.replyOn)+'/> 自动回复</label>'+
-      (this.replyOn?'<label>消息包含 <input id="mr-needle" value="'+esc(this.needle)+'" maxlength="512"/></label><label>原样回复 <textarea id="mr-text" rows="2">'+esc(this.text)+'</textarea></label><small>区分大小写。同一消息只回一次。默认同一聊天无人插话时，5 分钟最多回一次、每小时最多 4 次；冷却期间的消息不补发。</small><label><input type="checkbox" id="mr-manual-rearm"'+checked(this.manualRearm)+'/> 每次必须等我发言才再次自动回复</label>':'')+
+      (this.replyOn?'<label>消息包含 <input id="mr-needle" value="'+esc(this.needle)+'" maxlength="512"/></label><label>原样回复 <textarea id="mr-text" rows="2">'+esc(this.text)+'</textarea></label><small>区分大小写。每条新完成的助手消息命中即回复，同一消息只回一次，不设冷却时间或次数上限。</small><label><input type="checkbox" id="mr-manual-rearm"'+checked(this.manualRearm)+'/> 每次必须等我发言才再次自动回复</label>':'')+
       '<label><input type="checkbox" id="mr-approve"'+checked(this.approveOn)+'/> 自动审批</label>'+
       '<small>适用于协议能明确识别的普通只读操作及单次允许卡片，不需要填写域名。下单、支付、凭据、上传/写入删除或无法识别的内联卡片仍由你确认。</small>'+
       '<label><input type="checkbox" id="mr-enabled"'+checked(this.enabled)+'/> 启用这条规则</label></fieldset>'+

@@ -39,7 +39,7 @@ window.__TAURI_INTERNALS__ = {
    if(cmd==="get_singbox_executable_path") return sb;
    if(cmd==="pick_singbox_executable_path") return "C:/my tools/sing-box.exe";
    if(cmd==="set_singbox_executable_path") return {...sb,configuredPath:args.path,resolvedPath:args.path};
-   if(cmd==="set_modal_active") return state;
+   if(cmd==="set_modal_active") return null; // Rust Result<(), String>
    if(cmd==="plugin:event|listen") return 42;
    return null;
  }
@@ -58,6 +58,8 @@ try:
             page.wait_for_function("window.calls.some(x=>x[0]==='mark_manager_ui_painted')",timeout=8000)
             if platform=="windows":
                 page.locator("#settings-btn").click(timeout=2500)
+                page.wait_for_function("window.calls.some(([c,a])=>c==='set_modal_active'&&a.active===true)")
+                assert not page.get_by_text("Cannot read properties of null", exact=False).count()
                 page.locator("#muse-software-render").check()
                 page.wait_for_function("window.calls.some(([c,p])=>c==='software_render_preference'&&p.enabled===true)")
                 page.locator('[data-settings-tab="network"]').click()
@@ -97,6 +99,11 @@ try:
                 page.locator("#modal-cancel-btn").click()
                 assert page.locator("#open-muse-chat-rules").is_visible()
                 assert not page.locator("#modal-auto-approve-checkbox").is_checked()
+                assert not page.get_by_text("Cannot read properties of null", exact=False).count()
+                assert not page.get_by_text("Missing initial manager snapshot", exact=False).count()
+                page.locator("#modal-cancel-btn").click()
+                page.wait_for_function("window.calls.some(([c,a])=>c==='set_modal_active'&&a.active===false)")
+                assert not page.get_by_text("Cannot read properties of null", exact=False).count()
             else:
                 assert not page.locator("#muse-software-render").count()
             calls=[x[0] for x in page.evaluate("window.calls")]

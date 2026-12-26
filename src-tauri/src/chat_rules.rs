@@ -195,15 +195,9 @@ pub fn db(dir: &Path) -> Result<Connection, String> {
   let c = Connection::open(dir.join("muse-chat-rules.db")).map_err(|e| e.to_string())?;
   c.execute_batch("CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, rules TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS claims(account TEXT NOT NULL,sid TEXT NOT NULL,kind TEXT NOT NULL,event TEXT NOT NULL,PRIMARY KEY(account,sid,kind,event));
-    CREATE TABLE IF NOT EXISTS fences(account TEXT NOT NULL,sid TEXT NOT NULL,node TEXT NOT NULL,fingerprint TEXT NOT NULL,PRIMARY KEY(account,sid));
-    CREATE TABLE IF NOT EXISTS reply_windows(account TEXT NOT NULL,sid TEXT NOT NULL,event TEXT NOT NULL,reserved_at INTEGER NOT NULL,PRIMARY KEY(account,sid,event));
-    CREATE INDEX IF NOT EXISTS reply_window_time ON reply_windows(account,sid,reserved_at DESC);").map_err(|e|e.to_string())?;
-  if !c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_window_migrated')", [], |r| r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
-    c.execute_batch("BEGIN IMMEDIATE;
-      INSERT OR IGNORE INTO reply_windows(account,sid,event,reserved_at) SELECT account,sid,'',unixepoch() FROM fences;
-      CREATE TABLE IF NOT EXISTS reply_window_migrated(v INTEGER);
-      COMMIT;").map_err(|e|e.to_string())?;
-  }
+    CREATE TABLE IF NOT EXISTS fences(account TEXT NOT NULL,sid TEXT NOT NULL,node TEXT NOT NULL,fingerprint TEXT NOT NULL,PRIMARY KEY(account,sid));").map_err(|e|e.to_string())?;
+  // Previous releases may have left reply_windows and reply_window_migrated.
+  // They are no longer consulted; leave stored data intact for compatibility.
   Ok(c)
 }
 pub fn load(dir: &Path) -> Result<Config, String> {
@@ -254,7 +248,7 @@ pub fn fingerprint(text: &str) -> String {
   use sha2::{Digest, Sha256};
   format!("{:x}", Sha256::digest(text.trim().as_bytes()))
 }
-/// A fence blocks an echo/reply chain until a different human message is observed.
+/// Clear the optional manual-rearm fence only on a different human message.
 pub fn human(
   db: &Connection,
   account: &str,
@@ -293,16 +287,6 @@ pub fn fenced(db: &Connection, account: &str, sid: &str) -> Result<bool, String>
   )
   .map_err(|e| e.to_string())
 }
-/// For an unattended chat allow one NEW matched event per 5 minutes, at most
-/// four reservations per rolling hour. Count attempts, not only ACKs (timeouts
-/// can mean the server accepted a send). Do not defer or retransmit old events.
-pub fn wait_seconds(db: &Connection, account: &str, sid: &str) -> Result<i64, String> {
-  db.query_row("SELECT max(0,
-      coalesce(max(reserved_at)+300-unixepoch(),0),
-      CASE WHEN count(*)>=4 THEN min(reserved_at)+3600-unixepoch() ELSE 0 END)
-    FROM (SELECT reserved_at FROM reply_windows WHERE account=? AND sid=? ORDER BY reserved_at DESC LIMIT 4)",
-    params![account,sid], |r|r.get(0)).map_err(|e|e.to_string())
-}
 /// Commit before dispatch. Ambiguous network results deliberately never retransmit.
 pub fn claim(
   db: &mut Connection,
@@ -334,20 +318,12 @@ pub fn claim(
     return Ok(false);
   }
   if let Some((_, _, manual_only)) = reply {
-    if fenced(&t, account, sid)? && (manual_only || wait_seconds(&t, account, sid)? > 0) {
+    if manual_only && fenced(&t, account, sid)? {
       t.commit().map_err(|e| e.to_string())?; // suppressed events must not later replay
       return Ok(false);
     }
   }
   if let Some((node, txt, _)) = reply {
-    t.execute(
-      "INSERT INTO reply_windows VALUES(?,?,?,unixepoch())",
-      params![account, sid, event],
-    )
-    .map_err(|e| e.to_string())?;
-    t.execute("DELETE FROM reply_windows WHERE account=?1 AND sid=?2 AND rowid NOT IN
-      (SELECT rowid FROM reply_windows WHERE account=?1 AND sid=?2 ORDER BY reserved_at DESC,rowid DESC LIMIT 4)",
-      params![account,sid]).map_err(|e|e.to_string())?;
     t.execute(
       "REPLACE INTO fences VALUES(?,?,?,?)",
       params![account, sid, node, fingerprint(txt)],

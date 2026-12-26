@@ -259,14 +259,12 @@ impl SessionManager {
       if c.selected(account, sid).any(|r| r.action.reply().is_some()) {
         if let Ok((max, rows)) = client.history(sid).await {
           let events = cursor.advance(max, rows);
-          // Only a genuinely new human message may re-arm a conversation after its own response.
-          // If multiple turns arrived in one poll, do not send a now-stale reply to the previous turn.
-          let mut proposed = None;
+          // Process each distinct completed assistant message as soon as it is
+          // observed. A user's echoed reply is never an assistant trigger.
           if !events.is_empty() {
             let dir = self.app_data_dir().await;
             let db = chat_rules::db(&dir)?;
             for e in events {
-              proposed = None;
               if !e.complete {
                 continue;
               }
@@ -278,34 +276,34 @@ impl SessionManager {
                   &e.ids.iter().map(String::as_str).collect::<Vec<_>>(),
                   &e.text,
                 )?;
-              } else if let Some(text) = c.selected(account, sid).find_map(|r| {
+                continue;
+              }
+              let Some((text, manual)) = c.selected(account, sid).find_map(|r| {
                 r.action
                   .reply()
                   .filter(|(contains, _)| e.text.contains(contains))
                   .map(|(_, text)| (text.to_string(), r.manual_rearm))
-              }) {
-                proposed = Some((e.ids[0].clone(), text));
-              }
-            }
-          }
-          if let Some((event, (text, manual))) = proposed {
-            let node = Uuid::new_v4().to_string();
-            if self
-              .rule_claim(
-                c,
-                account,
-                sid,
-                "reply",
-                &event,
-                Some((&node, &text, manual)),
-              )
-              .await?
-            {
-              if client.reply(sid, &node, &text).await.is_ok() {
-                count += 1
-              } else {
-                transport_failed = true;
-                missed += 1;
+              }) else {
+                continue;
+              };
+              let node = Uuid::new_v4().to_string();
+              if self
+                .rule_claim(
+                  c,
+                  account,
+                  sid,
+                  "reply",
+                  &e.ids[0],
+                  Some((&node, &text, manual)),
+                )
+                .await?
+              {
+                if client.reply(sid, &node, &text).await.is_ok() {
+                  count += 1;
+                } else {
+                  transport_failed = true;
+                  missed += 1;
+                }
               }
             }
           }
@@ -318,17 +316,6 @@ impl SessionManager {
         let db = chat_rules::db(&dir)?;
         if chat_rules::fenced(&db, account, sid)? {
           let label = &listed[sid];
-          let seconds = chat_rules::wait_seconds(&db, account, sid)?;
-          if c
-            .selected(account, sid)
-            .any(|r| r.action.reply().is_some() && !r.manual_rearm)
-            && seconds > 0
-          {
-            waiting.push(format!(
-              "「{label}」回复冷却 {} 分钟",
-              seconds.saturating_add(59) / 60
-            ));
-          }
           if c
             .selected(account, sid)
             .any(|r| r.action.reply().is_some() && r.manual_rearm)

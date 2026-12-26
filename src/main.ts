@@ -1829,7 +1829,8 @@ systemDarkQuery.addEventListener("change", () => {
 });
 
 let snapshot: ManagerSnapshot | null = null;
-function isSnapshotNewerOrEqual(next: ManagerSnapshot): boolean {
+function isSnapshotNewerOrEqual(next: ManagerSnapshot | null | undefined): boolean {
+  if (!next) return false;
   return !(
     snapshot &&
     typeof snapshot.stateVersion === "number" &&
@@ -1840,7 +1841,13 @@ function isSnapshotNewerOrEqual(next: ManagerSnapshot): boolean {
 
 // Events, delayed IPC responses, and the initial get_manager_state may arrive
 // out of order. Preserve the newest authoritative state already received.
-function newestSnapshot(next: ManagerSnapshot): ManagerSnapshot {
+function newestSnapshot(next: ManagerSnapshot | null | undefined): ManagerSnapshot {
+  // IPC calls that return () resolve to null. Never turn an acknowledgement
+  // into a state replacement or hide an already active account.
+  if (!next) {
+    if (snapshot) return snapshot;
+    throw new Error("Missing initial manager snapshot");
+  }
   return snapshot && !isSnapshotNewerOrEqual(next) ? snapshot : next;
 }
 let hoverPrewarmTimer: number | null = null;
@@ -5327,9 +5334,8 @@ async function setModal(
   modal = next;
   if (wasActive !== isActive) {
     try {
-      snapshot = newestSnapshot(await invoke<ManagerSnapshot>("set_modal_active", {
-        active: isActive,
-      }));
+      // Native layout acknowledgement, not a manager-state snapshot.
+      await invoke<void>("set_modal_active", { active: isActive });
     } catch (err) {
       if (snapshot) {
         snapshot = { ...snapshot, notice: String(err) };
@@ -6423,7 +6429,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               selectedPool
                 ? tHtml("固定节点后该账号优先走所选节点；若全部池节点挂掉则拦截直连。点击「测速查IP」可实时验证命中节点与出口 IP。")
                 : tHtml(
-                    "仅作用于内嵌页面与协议直连（外部浏览器与更新检查不走此代理）；支持 Resin 粘性模板 {0}、{1}、{2}。",
+                    "仅作用于内嵌页面与协议直连（外部浏览器不走此代理）；支持 Resin 粘性模板 {0}、{1}、{2}。",
                     "<code>{account}</code>",
                     "<code>{provider}</code>",
                     "<code>{short_uuid}</code>"

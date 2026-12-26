@@ -195,7 +195,7 @@ mod worker {
       enabled: true,
       action: Action::Reply {
         contains: "A".into(),
-        text: " B ".into(),
+        text: " AB ".into(),
       },
     };
     let reply = rule.clone();
@@ -244,12 +244,12 @@ mod worker {
     assert_eq!(
       W.with(|w| w.borrow().sent.clone()),
       vec![
-        ("a".into(), "main".into(), " B ".into()),
-        ("a".into(), "side".into(), " B ".into())
+        ("a".into(), "main".into(), " AB ".into()),
+        ("a".into(), "side".into(), " AB ".into())
       ]
     );
     // Trigger a partial history outage; one session won't block the other
-    // session's status or clear its durable fence.
+    // session's status or prevent the next distinct matched message.
     W.with(|w| {
       w.borrow_mut()
         .history
@@ -260,21 +260,21 @@ mod worker {
       "main",
       json!([
         msg(2, "assistant", "A two"),
-        msg(3, "user", " B "),
-        msg(4, "assistant", "A echo")
+        msg(3, "user", " AB "),
+        msg(4, "assistant", "A new assistant event")
       ]),
     );
     let status = m
       .rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
       .unwrap();
-    assert!(status.contains("「main」回复冷却"));
-    assert_eq!(W.with(|w| w.borrow().sent.len()), 2);
+    assert!(!status.contains("冷却"));
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 3);
     set(
       "a",
       "main",
       json!([
-        msg(4, "assistant", "A echo"),
+        msg(4, "assistant", "A new assistant event"),
         msg(5, "user", "new human turn"),
         msg(6, "assistant", "A again")
       ]),
@@ -282,43 +282,36 @@ mod worker {
     m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
       .unwrap();
-    assert_eq!(W.with(|w| w.borrow().sent.len()), 3);
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 4);
     assert_eq!(
       W.with(|w| w.borrow().opens),
       2,
       "failed read caused a fresh transport"
     );
-    // Do not respond to older matching text if a subsequent assistant message supersedes it.
+    // Every distinct completed match in one poll is handled, even with a later nonmatch.
     set(
       "a",
       "main",
       json!([
         msg(6, "assistant", "A again"),
         msg(7, "user", "one more"),
-        msg(8, "assistant", "A should be ignored"),
-        msg(9, "assistant", "never mind")
+        msg(8, "assistant", "A first burst"),
+        msg(9, "assistant", "A second burst"),
+        msg(10, "assistant", "never mind")
       ]),
     );
     m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
       .unwrap();
-    assert_eq!(W.with(|w| w.borrow().sent.len()), 3);
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 6);
     // A scheduled push with the SAME text on a later day is independent. No
     // human message is injected. Lose its ACK, restart, don't repeat, and still
     // serve the next day's distinct event exactly once.
-    let dir = m.app_data_dir().await;
-    let age = || {
-      chat_rules::db(&dir)
-        .unwrap()
-        .execute("UPDATE reply_windows SET reserved_at=reserved_at-86401", [])
-        .unwrap()
-    };
-    age();
-    let periodic = msg(10, "assistant", "A 【请点一下】");
+    let periodic = msg(11, "assistant", "A 【请点一下】");
     set(
       "a",
       "main",
-      json!([msg(9, "assistant", "never mind"), periodic]),
+      json!([msg(10, "assistant", "never mind"), periodic]),
     );
     W.with(|w| w.borrow_mut().reply_uncertain = true);
     let st = m
@@ -326,25 +319,24 @@ mod worker {
       .await
       .unwrap();
     assert!(st.contains("未确认"));
-    assert_eq!(W.with(|w| w.borrow().sent.len()), 4);
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 7);
     W.with(|w| w.borrow_mut().reply_uncertain = false);
-    age();
     cursor.clear();
     transport = RuleTransport::default();
     m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
       .unwrap(); // restart baseline
     let mut replay = periodic.clone();
-    replay["seq"] = json!(11);
+    replay["seq"] = json!(12);
     set("a", "main", json!([periodic, replay]));
     m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
       .unwrap();
-    assert_eq!(W.with(|w| w.borrow().sent.len()), 4);
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 7);
     set(
       "a",
       "main",
-      json!([replay, msg(12, "assistant", "A 【请点一下】")]),
+      json!([replay, msg(13, "assistant", "A 【请点一下】")]),
     );
     m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
@@ -352,7 +344,7 @@ mod worker {
     m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
       .unwrap();
-    assert_eq!(W.with(|w| w.borrow().sent.len()), 5);
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 8);
     // Saving a new config invalidates the old worker's ability to dispatch even in-flight.
     m.rule_save(vec![], c.version).await.unwrap();
     set(
@@ -363,7 +355,7 @@ mod worker {
     m.rule_poll(&AppHandle, &c, "a", &mut cursor, &mut transport)
       .await
       .unwrap();
-    assert_eq!(W.with(|w| w.borrow().sent.len()), 5);
+    assert_eq!(W.with(|w| w.borrow().sent.len()), 8);
   }
   #[tokio::test]
   async fn failing_unrelated_chat_and_planned_rotation_do_not_starve_site_rules() {
